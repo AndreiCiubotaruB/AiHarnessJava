@@ -1,23 +1,56 @@
 import java.io.IOException;
 import java.nio.file.*;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 public class SummarizerEngine {
 
     private static final String SUMMARY_DIR = "SummarizedCS";
-    private static final int MAX_CHARS_PER_CHUNK = 10000;
-    private static final int MAX_CHARS_FOR_LLM_SLICE = 12000; 
+    private static final int DEFAULT_CHARS_PER_CHUNK = 10000;
+    private static final int DEFAULT_CHARS_FOR_LLM_SLICE = 12000;
+
+    private static final Pattern FILE_HEADER_PATTERN = Pattern.compile("^=== FILE:\\s*([^\\s(]+)");
+    private static final Pattern CLASS_HEADER_PATTERN = Pattern.compile("^\\s*\\[(CLASS|STRUCT|RECORD|INTERFACE)\\]\\s+(\\S+)\\s+\\[Lines\\s+(\\d+)-(\\d+)\\]");
+    private static final Pattern ENUM_HEADER_PATTERN = Pattern.compile("^\\s*\\[ENUM\\]\\s+(\\S+)\\s+\\[Lines\\s+(\\d+)-(\\d+)\\]");
 
     public interface LlamaSummarizer {
         String summarize(String signature, String prompt);
         void clearCache();
     }
 
+    public record ParsedSummaryClass(
+            String type,
+            String name,
+            int startLine,
+            int endLine,
+            String summaryText,
+            String headerAndSummary,
+            String fullClassText,
+            List<String> memberEntries) {}
+
+    public record ParsedSummaryFile(
+            String fileHeader,
+            String sourceFileName,
+            List<String> topEnumBlocks,
+            List<String> topEnumNames,
+            List<ParsedSummaryClass> classes) {}
+
     private final LlamaSummarizer llm;
+    private int maxCharsForLlmSlice;
 
     public SummarizerEngine(LlamaSummarizer llm) {
+        this(llm, DEFAULT_CHARS_FOR_LLM_SLICE);
+    }
+
+    public SummarizerEngine(LlamaSummarizer llm, int maxCharsForLlmSlice) {
         this.llm = llm;
+        this.maxCharsForLlmSlice = Math.max(1, maxCharsForLlmSlice);
+    }
+
+    public void setMaxCharsForLlmSlice(int maxCharsForLlmSlice) {
+        this.maxCharsForLlmSlice = Math.max(1, maxCharsForLlmSlice);
     }
 
     public void summarizeFolder(Path folderPath) throws IOException {
@@ -25,7 +58,7 @@ public class SummarizerEngine {
         List<Path> csFiles;
         try (Stream<Path> paths = Files.list(folderPath)) {
             csFiles = paths.filter(Files::isRegularFile)
-                    .filter(p -> p.toString().endsWith(".cs"))
+                    .filter(p -> p.toString().toLowerCase(Locale.ROOT).endsWith(".cs"))
                     .filter(p -> !p.toString().contains(SUMMARY_DIR))
                     .sorted()
                     .toList();
@@ -61,7 +94,6 @@ public class SummarizerEngine {
         sb.append("=== FILE: ").append(fileName)
           .append(" (Total Lines: ").append(parsedFile.totalLines()).append(") ===\n\n");
 
-        // Top-level Enums (outside classes)
         for (CsStructuralParser.ParsedEnum e : parsedFile.topEnums()) {
             System.out.printf("  Found Top-Level Enum: %s [Lines %d-%d]%n", e.name(), e.startLine(), e.endLine());
             sb.append(String.format("[ENUM] %s [Lines %d-%d]\n", e.name(), e.startLine(), e.endLine()));
@@ -71,7 +103,6 @@ public class SummarizerEngine {
             sb.append("\n");
         }
 
-        // Classes / Structs / Interfaces (including nested)
         for (CsStructuralParser.ParsedClass c : parsedFile.classes()) {
             renderClassSummary(sb, c, "");
         }
@@ -84,7 +115,6 @@ public class SummarizerEngine {
                 indent, c.type(), c.name(), c.startLine(), c.endLine(),
                 c.variables().size(), c.functions().size(), c.enums().size());
 
-        // 1. Summarize all functions/getters bottom-up
         Map<String, String> funcSummaries = new LinkedHashMap<>();
         for (CsStructuralParser.ParsedFunction f : c.functions()) {
             String key = f.name() + "@" + f.startLine();
@@ -92,14 +122,11 @@ public class SummarizerEngine {
             funcSummaries.put(key, sum);
         }
 
-        // 2. Summarize class using only aggregated member summaries
         String classSummary = generateClassSummary(c, funcSummaries);
 
-        // 3. Write class header & 2-sentence summary
         sb.append(String.format("%s[%s] %s [Lines %d-%d]\n", indent, c.type(), c.name(), c.startLine(), c.endLine()));
         sb.append(indent).append("SUMMARY: ").append(classSummary).append("\n\n");
 
-        // 4. Write Enums inside class
         for (CsStructuralParser.ParsedEnum e : c.enums()) {
             System.out.printf("%s    Found Enum: %s [Lines %d-%d]%n", indent, e.name(), e.startLine(), e.endLine());
             sb.append(String.format("%s  [ENUM] %s [Lines %d-%d]\n", indent, e.name(), e.startLine(), e.endLine()));
@@ -109,12 +136,10 @@ public class SummarizerEngine {
             sb.append("\n");
         }
 
-        // 5. Write PUBLIC / PROTECTED / PRIVATE sections
         appendVisibilitySection(sb, indent, "PUBLIC", CsStructuralParser.Visibility.PUBLIC, c, funcSummaries);
         appendVisibilitySection(sb, indent, "PROTECTED", CsStructuralParser.Visibility.PROTECTED, c, funcSummaries);
         appendVisibilitySection(sb, indent, "PRIVATE", CsStructuralParser.Visibility.PRIVATE, c, funcSummaries);
 
-        // 6. Recurse into nested classes/structs
         for (CsStructuralParser.ParsedClass nested : c.nestedClasses()) {
             renderClassSummary(sb, nested, indent + "  ");
         }
@@ -147,16 +172,10 @@ public class SummarizerEngine {
         sb.append("\n");
     }
 
-    /**
-     * Ports all Zero-Token Bypasses from your Python script before falling back to the LLM.
-     */
     private String generateFunctionSummary(CsStructuralParser.ParsedFunction f) {
         String sig = f.name() + "(" + f.params() + ")";
-
-        // Strip all comments (#region, //, ///, /* */) upfront before any checks or LLM calls
         String contentClean = CsStructuralParser.stripCommentsAndRegions(f.rawBody());
 
-        // 1A. Expression bodies (=>) not ending in '}'
         if (contentClean.contains("=>") && !contentClean.endsWith("}")) {
             String afterArrow = contentClean.substring(contentClean.indexOf("=>") + 2).trim();
             if (afterArrow.endsWith(";")) afterArrow = afterArrow.substring(0, afterArrow.length() - 1).trim();
@@ -170,7 +189,6 @@ public class SummarizerEngine {
         int bodyStart = contentClean.indexOf('{');
         int bodyEnd = contentClean.lastIndexOf('}');
 
-        // 1B. Abstract / interface definitions (no body, ends with ';')
         if (bodyStart == -1 && contentClean.endsWith(";")) {
             System.out.printf("    -> [Abstract/No Body] %s [Lines %d-%d]%n", sig, f.startLine(), f.endLine());
             return "Method definition (no body).";
@@ -179,13 +197,11 @@ public class SummarizerEngine {
         if (bodyStart != -1 && bodyStart < bodyEnd) {
             String innerNoComments = contentClean.substring(bodyStart + 1, bodyEnd).trim();
 
-            // 1C. Empty body (including methods that only contained comments)
             if (innerNoComments.isEmpty()) {
                 System.out.printf("    -> [Empty] %s [Lines %d-%d]%n", sig, f.startLine(), f.endLine());
                 return "Empty method body.";
             }
 
-            // 1D. Single-statement method (1 semicolon, no nested braces)
             long semiCount = innerNoComments.chars().filter(ch -> ch == ';').count();
             if (semiCount == 1 && innerNoComments.endsWith(";") && !innerNoComments.contains("{") && !innerNoComments.contains("}")) {
                 String statement = innerNoComments.replaceAll("\\s+", " ").trim();
@@ -194,11 +210,10 @@ public class SummarizerEngine {
             }
         }
 
-        // 2. Multi-statement LLM Summarization (pure comment-free code)
         String preview = contentClean;
         boolean truncated = false;
-        if (preview.length() > MAX_CHARS_FOR_LLM_SLICE) {
-            preview = preview.substring(0, MAX_CHARS_FOR_LLM_SLICE) + "\n}";
+        if (preview.length() > maxCharsForLlmSlice) {
+            preview = cutBeforeLineBoundary(preview, maxCharsForLlmSlice) + "\n}";
             truncated = true;
         }
 
@@ -216,8 +231,6 @@ public class SummarizerEngine {
         return summary;
     }
 
-    private boolean TrueOrFalse(boolean b) { return b; }
-
     private String generateClassSummary(CsStructuralParser.ParsedClass c, Map<String, String> funcSummaries) {
         StringBuilder overview = new StringBuilder();
         for (var v : c.variables()) {
@@ -232,17 +245,17 @@ public class SummarizerEngine {
         }
 
         String overviewStr = overview.toString();
-        if (overviewStr.length() > MAX_CHARS_FOR_LLM_SLICE) {
-            overviewStr = overviewStr.substring(0, MAX_CHARS_FOR_LLM_SLICE) + "\n    // ... members truncated ...";
+        if (overviewStr.length() > maxCharsForLlmSlice) {
+            overviewStr = cutBeforeLineBoundary(overviewStr, maxCharsForLlmSlice) + "\n    // ... members truncated ...";
         }
 
-        String classPseudoCode = c.type().toLowerCase() + " " + c.name() + " {\n" + overviewStr + "}";
+        String classPseudoCode = c.type().toLowerCase(Locale.ROOT) + " " + c.name() + " {\n" + overviewStr + "}";
         System.out.printf("    -> [LLM] Class Summary for %s [Lines %d-%d] (%d chars sent)... ",
                 c.name(), c.startLine(), c.endLine(), classPseudoCode.length());
 
         String prompt = String.format(
                 "Provide a maximum 2-sentence summary of the functionality and usage of this C# %s (%s) based on its members.\n```csharp\n%s\n```",
-                c.type().toLowerCase(), c.name(), classPseudoCode
+                c.type().toLowerCase(Locale.ROOT), c.name(), classPseudoCode
         );
 
         String summary = llm.summarize(c.type() + " " + c.name(), prompt);
@@ -250,31 +263,216 @@ public class SummarizerEngine {
         return summary;
     }
 
-    public static List<String> chunkSummaryFile(Path summaryFile) throws IOException {
-        List<String> lines = Files.readAllLines(summaryFile);
-        List<String> chunks = new ArrayList<>();
+    private static String cutBeforeLineBoundary(String text, int maxChars) {
+        if (text.length() <= maxChars) return text;
+        int lastNewline = text.lastIndexOf('\n', maxChars);
+        String candidate = (lastNewline > 0) ? text.substring(0, lastNewline) : text.substring(0, maxChars);
 
-        StringBuilder currentChunk = new StringBuilder();
-        String fileHeader = lines.isEmpty() ? "" : lines.get(0) + "\n\n";
-        currentChunk.append(fileHeader);
-
-        for (int i = 1; i < lines.size(); i++) {
-            String line = lines.get(i);
-            if (currentChunk.length() + line.length() > MAX_CHARS_PER_CHUNK &&
-                !line.trim().startsWith("-") &&
-                !line.trim().endsWith(":")) {
-
-                chunks.add(currentChunk.toString().trim());
-                currentChunk = new StringBuilder();
-                currentChunk.append(fileHeader);
+        String[] lines = candidate.split("\\r?\\n");
+        int depth = 0;
+        int lastCleanLine = -1;
+        for (int i = 0; i < lines.length; i++) {
+            String masked = CsStructuralParser.maskCommentsAndStrings(lines[i]);
+            for (int c = 0; c < masked.length(); c++) {
+                if (masked.charAt(c) == '{') depth++;
+                else if (masked.charAt(c) == '}') depth = Math.max(0, depth - 1);
             }
-            currentChunk.append(line).append("\n");
+            String trimmed = lines[i].trim();
+            if (depth <= 1 && (trimmed.equals("}") || trimmed.endsWith(";"))) {
+                lastCleanLine = i;
+            }
         }
 
-        if (currentChunk.length() > fileHeader.length()) {
-            chunks.add(currentChunk.toString().trim());
+        if (lastCleanLine > 0) {
+            return String.join("\n", Arrays.copyOfRange(lines, 0, lastCleanLine + 1));
+        }
+        return candidate;
+    }
+    
+    /**
+     * Pure zero-LLM structural parser for .summary files produced by SummarizerEngine.
+     * Separates file header, top-level enums, and class/struct/interface summaries from member lists.
+     */
+    public static ParsedSummaryFile parseSummaryFile(Path summaryFile) throws IOException {
+        List<String> lines = Files.readAllLines(summaryFile);
+        String fileHeader = lines.isEmpty() ? "" : lines.get(0).trim();
+        String sourceFileName = summaryFile.getFileName().toString().replaceAll("(?i)\\.summary$", ".cs");
+
+        Matcher fm = FILE_HEADER_PATTERN.matcher(fileHeader);
+        if (fm.find()) {
+            sourceFileName = fm.group(1).trim();
         }
 
+        List<String> topEnumBlocks = new ArrayList<>();
+        List<String> topEnumNames = new ArrayList<>();
+        List<ParsedSummaryClass> classes = new ArrayList<>();
+
+        int i = 1;
+        while (i < lines.size()) {
+            String line = lines.get(i);
+            Matcher cm = CLASS_HEADER_PATTERN.matcher(line);
+            Matcher em = ENUM_HEADER_PATTERN.matcher(line);
+
+            if (cm.find()) {
+                String type = cm.group(1).trim();
+                String name = cm.group(2).trim();
+                int startLine = Integer.parseInt(cm.group(3));
+                int endLine = Integer.parseInt(cm.group(4));
+
+                StringBuilder fullBlock = new StringBuilder(line).append("\n");
+                String summaryText = "";
+                StringBuilder headerAndSum = new StringBuilder(line).append("\n");
+                List<String> memberEntries = new ArrayList<>();
+                String currentVisLabel = "";
+                String currentKindLabel = "";
+
+                i++;
+                if (i < lines.size() && lines.get(i).trim().startsWith("SUMMARY:")) {
+                    String sumLine = lines.get(i);
+                    summaryText = sumLine.trim().substring("SUMMARY:".length()).trim();
+                    headerAndSum.append(sumLine).append("\n");
+                    fullBlock.append(sumLine).append("\n");
+                    i++;
+                }
+
+                while (i < lines.size()) {
+                    String cur = lines.get(i);
+                    if (CLASS_HEADER_PATTERN.matcher(cur).find()) {
+                        break;
+                    }
+                    // Top-level enum (not indented) starts a new top-level item
+                    if (!cur.startsWith(" ") && ENUM_HEADER_PATTERN.matcher(cur).find()) {
+                        break;
+                    }
+                    fullBlock.append(cur).append("\n");
+                    String trimmed = cur.trim();
+                    if (trimmed.equals("[PUBLIC]") || trimmed.equals("[PROTECTED]") || trimmed.equals("[PRIVATE]")) {
+                        currentVisLabel = trimmed;
+                    } else if (trimmed.equals("VARIABLES:") || trimmed.equals("FUNCTIONS:")) {
+                        currentKindLabel = trimmed;
+                    } else if (trimmed.startsWith("[ENUM]")) {
+                        StringBuilder nestedEnum = new StringBuilder(cur).append("\n");
+                        while (i + 1 < lines.size() && lines.get(i + 1).trim().startsWith("- ")) {
+                            i++;
+                            fullBlock.append(lines.get(i)).append("\n");
+                            nestedEnum.append(lines.get(i)).append("\n");
+                        }
+                        memberEntries.add(nestedEnum.toString().trim());
+                    } else if (trimmed.startsWith("- ")) {
+                        String prefix = (!currentVisLabel.isEmpty() && !currentKindLabel.isEmpty())
+                                ? (currentVisLabel + " " + currentKindLabel + " ")
+                                : "";
+                        memberEntries.add(prefix + trimmed);
+                    }
+                    i++;
+                }
+
+                classes.add(new ParsedSummaryClass(
+                        type, name, startLine, endLine,
+                        summaryText,
+                        headerAndSum.toString().trim(),
+                        fullBlock.toString().trim(),
+                        memberEntries
+                ));
+            } else if (em.find()) {
+                topEnumNames.add(em.group(1).trim());
+                StringBuilder enumBlock = new StringBuilder(line).append("\n");
+                i++;
+                while (i < lines.size() && lines.get(i).trim().startsWith("- ")) {
+                    enumBlock.append(lines.get(i)).append("\n");
+                    i++;
+                }
+                topEnumBlocks.add(enumBlock.toString().trim());
+            } else {
+                i++;
+            }
+        }
+
+        return new ParsedSummaryFile(fileHeader, sourceFileName, topEnumBlocks, topEnumNames, classes);
+    }
+
+    /**
+     * Chunks a single class's member list cleanly at member boundaries, repeating the file header
+     * and class summary on every chunk so context is never broken mid-member.
+     * If the entire class fits within maxChars, returns it as a single chunk.
+     */
+    public static List<String> chunkClassMembersByBoundary(
+            String fileHeader,
+            ParsedSummaryClass cls,
+            int maxChars) {
+
+        int limit = Math.max(1, maxChars);
+        String fullWithHeader = fileHeader + "\n\n" + cls.fullClassText();
+        if (fullWithHeader.length() <= limit) {
+            return List.of(fullWithHeader.trim());
+        }
+
+        String prefix = fileHeader + "\n\n" + cls.headerAndSummary() + "\n";
+        List<String> chunks = new ArrayList<>();
+        StringBuilder current = new StringBuilder(prefix);
+
+        for (String entry : cls.memberEntries()) {
+            if (current.length() + entry.length() + 1 > limit && current.length() > prefix.length()) {
+                chunks.add(current.toString().trim());
+                current = new StringBuilder(prefix);
+            }
+            current.append(entry).append("\n");
+        }
+
+        if (current.length() > prefix.length() || chunks.isEmpty()) {
+            chunks.add(current.toString().trim());
+        }
         return chunks;
+    }
+
+    public static List<String> chunkSummaryFile(Path summaryFile) throws IOException {
+        return chunkSummaryFile(summaryFile, DEFAULT_CHARS_PER_CHUNK);
+    }
+
+    /**
+     * Boundary-aware summary chunker: never splits mid-member or separates a class header
+     * from its SUMMARY. If the entire file fits within maxCharsPerChunk, returns it whole.
+     */
+    public static List<String> chunkSummaryFile(Path summaryFile, int maxCharsPerChunk) throws IOException {
+        int limit = Math.max(1, maxCharsPerChunk);
+        String fullText = Files.readString(summaryFile).trim();
+        if (fullText.length() <= limit) {
+            return List.of(fullText);
+        }
+
+        ParsedSummaryFile parsed = parseSummaryFile(summaryFile);
+        List<String> chunks = new ArrayList<>();
+        String filePrefix = parsed.fileHeader() + "\n\n";
+        StringBuilder current = new StringBuilder(filePrefix);
+
+        for (String enumBlock : parsed.topEnumBlocks()) {
+            if (current.length() + enumBlock.length() + 2 > limit && current.length() > filePrefix.length()) {
+                chunks.add(current.toString().trim());
+                current = new StringBuilder(filePrefix);
+            }
+            current.append(enumBlock).append("\n\n");
+        }
+
+        for (ParsedSummaryClass cls : parsed.classes()) {
+            String block = cls.fullClassText();
+            if (filePrefix.length() + block.length() <= limit) {
+                if (current.length() + block.length() + 2 > limit && current.length() > filePrefix.length()) {
+                    chunks.add(current.toString().trim());
+                    current = new StringBuilder(filePrefix);
+                }
+                current.append(block).append("\n\n");
+            } else {
+                if (current.length() > filePrefix.length()) {
+                    chunks.add(current.toString().trim());
+                    current = new StringBuilder(filePrefix);
+                }
+                chunks.addAll(chunkClassMembersByBoundary(parsed.fileHeader(), cls, limit));
+            }
+        }
+
+        if (current.length() > filePrefix.length()) {
+            chunks.add(current.toString().trim());
+        }
+        return chunks.isEmpty() ? List.of(fullText) : chunks;
     }
 }

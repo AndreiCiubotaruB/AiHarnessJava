@@ -1,0 +1,627 @@
+import java.io.IOException;
+import java.nio.file.*;
+import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class ExecuteStage extends AbstractWorkflowStage<ExecuteStage.Input, ExecuteStage.ExecuteResult> {
+
+    public record Input(
+            PlanStage.PlanResult planResult,
+            String relevantItemsManifest,
+            String verifyFeedback) {}
+
+    public record ExecuteResult(
+            Set<Path> modifiedFiles,
+            Map<Path, String> perFileDiffs,
+            Map<Integer, String> perStepDiffs,
+            String combinedDiffs) {}
+
+    private int readOnlyPaddingLines;
+
+    public ExecuteStage(
+            Path workspaceDir,
+            LlamaClient llamaClient,
+            ThinkLoopExecutor thinkLoop,
+            DiffAndPatchManager diffManager,
+            InteractionController interaction,
+            WorkflowLimits limits,
+            Set<Path> activeTrackedFiles,
+            Path limitsFilePath) {
+        super(workspaceDir, llamaClient, thinkLoop, diffManager, interaction, limits, activeTrackedFiles, limitsFilePath);
+        this.readOnlyPaddingLines = limits.getMaxExecuteReadOnlyPaddingLines();
+    }
+
+    @Override
+    public int getStageNumber() {
+        return 4;
+    }
+
+    @Override
+    public String getStageName() {
+        return "Execute Stage";
+    }
+
+    @Override
+    protected ExecuteResult runStageLogic(Input input) throws IOException {
+        System.out.println("\n--- STAGE 4: EXECUTE ---");
+
+        List<DiffAndPatchManager.PlanStep> workingSteps = cloneSteps(input.planResult().steps());
+        Set<Path> targetFiles = new LinkedHashSet<>();
+        for (DiffAndPatchManager.PlanStep s : workingSteps) {
+            targetFiles.add(workspaceDir.resolve(s.file).toAbsolutePath().normalize());
+        }
+        diffManager.initDiffTracking(targetFiles);
+
+        PromptLedger tempBuilder = new PromptLedger("");
+        Map<Integer, String> perStepDiffs = new LinkedHashMap<>();
+
+        for (int i = 0; i < workingSteps.size(); i++) {
+            DiffAndPatchManager.PlanStep step = workingSteps.get(i);
+            Path csFile = workspaceDir.resolve(step.file).toAbsolutePath().normalize();
+            List<DiffAndPatchManager.PlanStep> remainingSteps = workingSteps.subList(i + 1, workingSteps.size());
+
+            System.out.printf("Executing Step %d/%d [%s] on %s [Lines %d-%d]...%n",
+                    i + 1, workingSteps.size(), step.actionType, step.file, step.startLine, step.endLine);
+
+            String stepDependencies = filterRelevantItemsForStep(input.relevantItemsManifest(), step);
+            String stepVerifyFeedback = filterVerifyFeedbackForStep(input.verifyFeedback(), step);
+
+            List<String> generatedLines = executeStepWithContextRecovery(
+                    tempBuilder,
+                    input.planResult().generalPlan(),
+                    step,
+                    csFile,
+                    stepDependencies,
+                    stepVerifyFeedback,
+                    readOnlyPaddingLines,
+                    0
+            );
+
+            String stepDiff = diffManager.applyStepAndGenerateDiff(csFile, step, generatedLines, remainingSteps);
+            activeTrackedFiles.add(csFile);
+            perStepDiffs.put(step.stepNumber, stepDiff);
+        }
+
+        Map<Path, String> perFileDiffs = new LinkedHashMap<>();
+        StringBuilder combinedCleanDiffs = new StringBuilder();
+        for (Path csFile : targetFiles) {
+            String diffContent = diffManager.readDiffFile(csFile);
+            if (!diffContent.isBlank()) {
+                perFileDiffs.put(csFile, diffContent);
+                combinedCleanDiffs.append(diffContent).append("\n\n");
+            }
+        }
+
+        String combined = combinedCleanDiffs.toString().trim();
+        System.out.println("\n=== GENERATED GIT-STYLE DIFFS ===\n" + (combined.isEmpty() ? "(No diffs generated)" : combined));
+        return new ExecuteResult(targetFiles, perFileDiffs, perStepDiffs, combined);
+    }
+
+    @Override
+    protected ExecuteResult handleContextLimitExceeded(
+            Input input,
+            LlamaClient.ContextLimitExceededException ex,
+            int splitDepth) throws IOException {
+        if (!activeTrackedFiles.isEmpty() && hasActiveDiffs(activeTrackedFiles)) {
+            System.out.println("  [Stage 4 Split Recovery] Rolling back partial execute edits before retrying with tighter context...");
+            diffManager.rollback(activeTrackedFiles);
+            activeTrackedFiles.clear();
+        }
+        this.readOnlyPaddingLines = Math.max(0, limits.getMaxExecuteReadOnlyPaddingLines() - splitDepth);
+        return runStageLogic(input);
+    }
+
+    private List<String> executeStepWithContextRecovery(
+            PromptLedger contextBuilder,
+            String generalPlan,
+            DiffAndPatchManager.PlanStep step,
+            Path csFile,
+            String stepDependencies,
+            String stepVerifyFeedback,
+            int paddingLines,
+            int splitDepth) throws IOException {
+
+        String readOnlyBefore = "";
+        String targetSlice = "";
+        String readOnlyAfter = "";
+
+        if (step.actionType == DiffAndPatchManager.ActionType.MODIFY) {
+            readOnlyBefore = paddingLines > 0 ? readContextWindow(csFile, step.startLine - paddingLines, step.startLine - 1) : "";
+            targetSlice = readLinesSlice(csFile, step.startLine, step.endLine);
+            readOnlyAfter = paddingLines > 0 ? readContextWindow(csFile, step.endLine + 1, step.endLine + paddingLines) : "";
+        } else if (step.actionType == DiffAndPatchManager.ActionType.INSERT_BEFORE) {
+            readOnlyBefore = paddingLines > 0 ? readContextWindow(csFile, step.startLine - paddingLines, step.startLine - 1) : "";
+            readOnlyAfter = readContextWindow(csFile, step.startLine, step.startLine + Math.max(1, paddingLines));
+        } else if (step.actionType == DiffAndPatchManager.ActionType.INSERT_AFTER) {
+            readOnlyBefore = readContextWindow(csFile, step.endLine - Math.max(1, paddingLines), step.endLine);
+            readOnlyAfter = paddingLines > 0 ? readContextWindow(csFile, step.endLine + 1, step.endLine + paddingLines) : "";
+        }
+
+        try {
+            return executeStepDirect(
+                    contextBuilder, generalPlan, step, stepDependencies,
+                    readOnlyBefore, targetSlice, readOnlyAfter, stepVerifyFeedback, true);
+        } catch (LlamaClient.ContextLimitExceededException cle) {
+            if (splitDepth >= limits.getMaxContextSplitDepth()) {
+                throw cle;
+            }
+
+            if (paddingLines > 1) {
+                int smallerPadding = paddingLines / 2;
+                System.out.printf("  [Stage 4 Split Recovery] Shrinking read-only padding to %d line(s) for Step %d...%n",
+                        smallerPadding, step.stepNumber);
+                return executeStepWithContextRecovery(
+                        contextBuilder, generalPlan, step, csFile, stepDependencies, stepVerifyFeedback, smallerPadding, splitDepth + 1);
+            }
+
+            if (step.actionType == DiffAndPatchManager.ActionType.MODIFY) {
+                List<String> targetLines = Arrays.asList(targetSlice.split("\\r?\\n", -1));
+                if (targetLines.size() >= 4) {
+                    return executeSplitModifyStep(
+                            contextBuilder, generalPlan, step, csFile, stepDependencies,
+                            readOnlyBefore, targetLines, readOnlyAfter, stepVerifyFeedback, splitDepth + 1);
+                }
+            }
+
+            return executeSplitSequentialGeneration(
+                    contextBuilder, generalPlan, step, stepDependencies,
+                    readOnlyBefore, targetSlice, readOnlyAfter, stepVerifyFeedback, splitDepth + 1);
+        }
+    }
+
+    private List<String> executeSplitModifyStep(
+            PromptLedger contextBuilder,
+            String generalPlan,
+            DiffAndPatchManager.PlanStep step,
+            Path csFile,
+            String stepDependencies,
+            String readOnlyBefore,
+            List<String> targetLines,
+            String readOnlyAfter,
+            String stepVerifyFeedback,
+            int splitDepth) {
+
+        int splitIdx = findBestSplitIndex(csFile, step.startLine, targetLines);
+        int midLine = step.startLine + splitIdx - 1;
+
+        List<String> topLines = targetLines.subList(0, splitIdx);
+        List<String> bottomLines = targetLines.subList(splitIdx, targetLines.size());
+
+        String topSlice = String.join("\n", topLines);
+        String bottomSlice = String.join("\n", bottomLines);
+        String topAfterBoundary = String.join("\n", bottomLines.subList(0, Math.min(3, bottomLines.size())));
+
+        System.out.printf("  [Stage 4 Split Recovery] Splitting MODIFY Step %d (%d-%d) cleanly at line %d (depth %d)...%n",
+                step.stepNumber, step.startLine, step.endLine, midLine, splitDepth);
+
+        DiffAndPatchManager.PlanStep part1Step = new DiffAndPatchManager.PlanStep(
+                step.stepNumber,
+                DiffAndPatchManager.ActionType.MODIFY,
+                step.file,
+                step.targetName + " [Part 1/2]",
+                step.startLine,
+                midLine,
+                step.conceptualChange + " (Implement ONLY the changes belonging to lines "
+                        + step.startLine + "-" + midLine + "; Part 2 will handle lines "
+                        + (midLine + 1) + "-" + step.endLine + ".)"
+        );
+
+        List<String> part1Result = generateModifySubSlice(
+                contextBuilder, generalPlan, part1Step, csFile, stepDependencies,
+                readOnlyBefore, topSlice, topAfterBoundary, stepVerifyFeedback, splitDepth);
+
+        String part1Tail = String.join("\n",
+                part1Result.subList(Math.max(0, part1Result.size() - 4), part1Result.size()));
+        String part1Summary = llamaClient.summarizeInternalContext(
+                "PART 1 ALREADY IMPLEMENTED", String.join("\n", part1Result));
+
+        DiffAndPatchManager.PlanStep part2Step = new DiffAndPatchManager.PlanStep(
+                step.stepNumber,
+                DiffAndPatchManager.ActionType.MODIFY,
+                step.file,
+                step.targetName + " [Part 2/2]",
+                midLine + 1,
+                step.endLine,
+                step.conceptualChange + " (Part 1 already handled lines " + step.startLine + "-" + midLine
+                        + " [" + part1Summary + "]. Implement ONLY the remaining changes belonging to lines "
+                        + (midLine + 1) + "-" + step.endLine + ".)"
+        );
+
+        List<String> part2Result = generateModifySubSlice(
+                contextBuilder, generalPlan, part2Step, csFile, stepDependencies,
+                part1Tail, bottomSlice, readOnlyAfter, stepVerifyFeedback, splitDepth);
+
+        List<String> combined = new ArrayList<>(part1Result.size() + part2Result.size());
+        combined.addAll(part1Result);
+        combined.addAll(part2Result);
+
+        String combinedStr = String.join("\n", combined);
+        String fullOldSlice = String.join("\n", targetLines);
+        if (!hasBalancedBraces(DiffAndPatchManager.ActionType.MODIFY, fullOldSlice, combinedStr)) {
+            System.out.println("  [Stage 4 Split Recovery] Warning: merged split slice brace balance mismatch; Stage 5 Verify will inspect.");
+        }
+        return combined;
+    }
+
+    private List<String> generateModifySubSlice(
+            PromptLedger contextBuilder,
+            String generalPlan,
+            DiffAndPatchManager.PlanStep subStep,
+            Path csFile,
+            String stepDependencies,
+            String readOnlyBefore,
+            String subSlice,
+            String readOnlyAfter,
+            String stepVerifyFeedback,
+            int splitDepth) {
+        try {
+            return executeStepDirect(
+                    contextBuilder, generalPlan, subStep, stepDependencies,
+                    readOnlyBefore, subSlice, readOnlyAfter, stepVerifyFeedback, false);
+        } catch (LlamaClient.ContextLimitExceededException cle) {
+            List<String> subLines = Arrays.asList(subSlice.split("\\r?\\n", -1));
+            if (splitDepth >= limits.getMaxContextSplitDepth() || subLines.size() < 4) {
+                throw cle;
+            }
+            return executeSplitModifyStep(
+                    contextBuilder, generalPlan, subStep, csFile, stepDependencies,
+                    readOnlyBefore, subLines, readOnlyAfter, stepVerifyFeedback, splitDepth + 1);
+        }
+    }
+
+    private List<String> executeSplitSequentialGeneration(
+            PromptLedger contextBuilder,
+            String generalPlan,
+            DiffAndPatchManager.PlanStep step,
+            String stepDependencies,
+            String readOnlyBefore,
+            String targetSlice,
+            String readOnlyAfter,
+            String stepVerifyFeedback,
+            int splitDepth) {
+
+        System.out.printf("  [Stage 4 Split Recovery] Generating Step %d (%s) in 2 sequential parts (depth %d)...%n",
+                step.stepNumber, step.actionType, splitDepth);
+
+        DiffAndPatchManager.PlanStep part1Step = new DiffAndPatchManager.PlanStep(
+                step.stepNumber,
+                step.actionType,
+                step.file,
+                step.targetName + " [Part 1/2]",
+                step.startLine,
+                step.endLine,
+                step.conceptualChange + " (Generate ONLY the FIRST HALF of the required code, stopping cleanly at a complete statement or member boundary. Part 2 will emit the rest.)"
+        );
+
+        List<String> part1Lines = executeStepDirect(
+                contextBuilder, generalPlan, part1Step, stepDependencies,
+                readOnlyBefore, targetSlice, readOnlyAfter, stepVerifyFeedback, false);
+
+        String part1Tail = String.join("\n",
+                part1Lines.subList(Math.max(0, part1Lines.size() - 6), part1Lines.size()));
+        String part1Summary = llamaClient.summarizeInternalContext(
+                "PART 1 ALREADY GENERATED", String.join("\n", part1Lines));
+
+        DiffAndPatchManager.PlanStep part2Step = new DiffAndPatchManager.PlanStep(
+                step.stepNumber,
+                step.actionType,
+                step.file,
+                step.targetName + " [Part 2/2]",
+                step.startLine,
+                step.endLine,
+                step.conceptualChange + " (Part 1 already generated: [" + part1Summary
+                        + "]. Output ONLY the REMAINING code continuing immediately after READ-ONLY CONTEXT BEFORE. Do NOT repeat Part 1.)"
+        );
+
+        List<String> part2Lines = executeStepDirect(
+                contextBuilder, generalPlan, part2Step, stepDependencies,
+                part1Tail, "", readOnlyAfter, stepVerifyFeedback, false);
+
+        List<String> combined = new ArrayList<>(part1Lines.size() + part2Lines.size());
+        combined.addAll(part1Lines);
+        combined.addAll(part2Lines);
+        return combined;
+    }
+
+    private List<String> executeStepDirect(
+            PromptLedger contextBuilder,
+            String generalPlan,
+            DiffAndPatchManager.PlanStep step,
+            String stepDependencies,
+            String readOnlyBefore,
+            String targetSlice,
+            String readOnlyAfter,
+            String stepVerifyFeedback,
+            boolean enforceBraceBalance) {
+
+        String feedback = "";
+        String lastValidCandidate = null;
+        int maxRetries = limits.getMaxThinkSteps();
+
+        String actionInstruction = switch (step.actionType) {
+            case MODIFY -> "Replace ONLY the TARGET CODE SLICE TO REPLACE with complete, verbatim C# lines. Never use ellipsis comments like '// ... existing code ...' and do NOT include READ-ONLY context lines.";
+            case INSERT_BEFORE -> "Output ONLY the brand-new C# code lines to insert immediately BEFORE the anchor shown at the start of READ-ONLY CONTEXT AFTER. Do NOT repeat existing lines or use placeholder comments.";
+            case INSERT_AFTER -> "Output ONLY the brand-new C# code lines to insert immediately AFTER the anchor shown at the end of READ-ONLY CONTEXT BEFORE. Do NOT repeat existing lines or use placeholder comments.";
+            case CREATE_FILE -> "Output the complete C# source code for the brand-new file without any placeholder comments.";
+        };
+
+        String mutateSysPrompt = """
+            Implement the STEP TO EXECUTE in valid C# matching surrounding indentation and naming.
+            If PREVIOUS VERIFICATION ISSUES TO FIX is present, you MUST apply those fixes in addition to the step goal.
+            Keep your internal reasoning brief and direct so you leave ample room for the full C# code output.
+            """ + actionInstruction + """
+            Output strictly in this format:
+            THOUGHT: <1-2 concise sentences>
+            STAGE_ACTION: FINAL_OUTPUT
+            MODIFIED_CODE_START
+            <exact C# code lines>
+            MODIFIED_CODE_END
+            """;
+
+        for (int attempt = 1; attempt <= Math.max(1, maxRetries); attempt++) {
+            String execContext = contextBuilder.buildExecuteContext(
+                    generalPlan,
+                    step,
+                    stepDependencies,
+                    readOnlyBefore,
+                    targetSlice,
+                    readOnlyAfter,
+                    stepVerifyFeedback
+            );
+            if (!feedback.isBlank()) {
+                execContext += "\n\n=== PREVIOUS ATTEMPT ISSUE ===\n" + feedback;
+            }
+
+            String mutationResponse = thinkLoop.executeLoop(mutateSysPrompt, execContext, 1);
+            String newCodeBlock = extractBetween(mutationResponse, "MODIFIED_CODE_START", "MODIFIED_CODE_END");
+
+            if (newCodeBlock.equals(mutationResponse.trim()) || newCodeBlock.isBlank()) {
+                feedback = "Formatting Error: Wrap non-empty C# code between MODIFIED_CODE_START and MODIFIED_CODE_END.";
+                System.out.println("  [Execute Validation] Attempt " + attempt + " missing code markers. Retrying...");
+                continue;
+            }
+
+            if (containsElisionPlaceholder(newCodeBlock)) {
+                feedback = "Placeholder Error: Do NOT omit code with '// ...' or ellipsis comments. Output exact, complete code lines only.";
+                System.out.println("  [Execute Validation] Attempt " + attempt + " used elision placeholder. Retrying...");
+                continue;
+            }
+
+            if (enforceBraceBalance && step.actionType == DiffAndPatchManager.ActionType.MODIFY
+                    && newCodeBlock.trim().equals(targetSlice.trim())) {
+                feedback = "No-Op Error: You returned the exact unchanged original code. Apply the requested GOAL changes.";
+                System.out.println("  [Execute Validation] Attempt " + attempt + " returned unchanged code. Retrying...");
+                continue;
+            }
+
+            if (enforceBraceBalance && !hasBalancedBraces(step.actionType, targetSlice, newCodeBlock)) {
+                feedback = "Syntax Error: Unbalanced '{' or '}' braces in generated code.";
+                System.out.println("  [Execute Validation] Attempt " + attempt + " failed brace check. Retrying...");
+                continue;
+            }
+
+            lastValidCandidate = newCodeBlock;
+
+            String validateSysPrompt = """
+                Verify whether the GENERATED CODE implements EVERY item in STEP TO EXECUTE and any VERIFICATION ISSUES TO FIX with exact identifier names.
+                - Check every single field name, method name, and item listed in STEP TO EXECUTE and SHARED CONTRACT.
+                - Fail if ANY item is omitted, abbreviated, or uses a different identifier spelling (for example missing underscore or different suffix).
+                - If VERIFICATION ISSUES TO FIX is present, it overrides any conflicting wording in STEP TO EXECUTE.
+                - Keep REASON to 1-2 short sentences naming the exact missing or mismatched identifier.
+                Output strictly:
+                ADHERENCE_VERDICT: <PASSED | FAILED>
+                REASON: <concise explanation>
+                """;
+            String validateUserPrompt = "=== SHARED CONTRACT (EXACT IDENTIFIERS) ===\n" + generalPlan
+                    + "\n\n=== STEP TO EXECUTE ===\n"
+                    + "ACTION: " + step.actionType + "\nGOAL: " + step.conceptualChange
+                    + (stepVerifyFeedback.isBlank()
+                        ? "" : "\n\n=== VERIFICATION ISSUES TO FIX (AUTHORITATIVE OVERRIDE) ===\n" + stepVerifyFeedback)
+                    + (step.actionType == DiffAndPatchManager.ActionType.MODIFY && !targetSlice.isBlank()
+                        ? "\n\n=== ORIGINAL CODE SLICE ===\n" + targetSlice : "")
+                    + "\n\n=== GENERATED CODE ===\n" + newCodeBlock;
+
+            String valResponse = llamaClient.chatCompletion(validateSysPrompt, validateUserPrompt);
+            String verdict = extractField(valResponse, "ADHERENCE_VERDICT:");
+            String reason = extractField(valResponse, "REASON:");
+
+            if (verdict.toUpperCase(Locale.ROOT).contains("PASSED")) {
+                System.out.println("  [Execute Validation] Step " + step.stepNumber + " passed on attempt " + attempt + ".");
+                return Arrays.asList(newCodeBlock.split("\\r?\\n", -1));
+            }
+
+            feedback = reason;
+            System.out.println("  [Execute Validation] Attempt " + attempt + " failed (" + feedback + "). Retrying...");
+        }
+
+        if (lastValidCandidate != null) {
+            System.out.println("  [Execute] Using last syntax-valid candidate for Step " + step.stepNumber + " (Stage 5 Verify will validate).");
+            return Arrays.asList(lastValidCandidate.split("\\r?\\n", -1));
+        }
+
+        throw new IllegalStateException("Step " + step.stepNumber + " (" + step.file + ") failed to produce valid code after " + maxRetries + " attempts.");
+    }
+
+    private int findBestSplitIndex(Path csFile, int sliceStartLine, List<String> lines) {
+        int n = lines.size();
+        int mid = n / 2;
+        int lo = Math.max(1, n / 4);
+        int hi = Math.min(n - 1, (3 * n) / 4);
+
+        try {
+            if (csFile != null && Files.exists(csFile)) {
+                CsStructuralParser.ParsedFile parsed = CsStructuralParser.parse(csFile);
+                List<Integer> fnStarts = new ArrayList<>();
+                for (CsStructuralParser.ParsedClass cls : parsed.classes()) {
+                    collectFunctionStartLines(cls, fnStarts);
+                }
+                int bestFnIdx = -1;
+                int bestFnDist = Integer.MAX_VALUE;
+                for (int fnStart : fnStarts) {
+                    int relIdx = fnStart - sliceStartLine;
+                    if (relIdx >= lo && relIdx <= hi) {
+                        int dist = Math.abs(relIdx - mid);
+                        if (dist < bestFnDist) {
+                            bestFnDist = dist;
+                            bestFnIdx = relIdx;
+                        }
+                    }
+                }
+                if (bestFnIdx != -1) {
+                    return bestFnIdx;
+                }
+            }
+        } catch (Exception ignored) {
+            System.out.println("\n\n\n\n!!!!!!!!!!!! error ignored \n\n"+ignored+"\n\n!!!!!!!!!!!!!!!!!!!!\n\n\n\n\n\n");
+        }
+
+        int bracketCut = findCodeCutBeforeFunction(lines, 0, mid);
+        if (bracketCut + 1 >= lo && bracketCut + 1 <= hi) {
+            return bracketCut + 1;
+        }
+
+        int depth = 0;
+        int bestIdx = mid;
+        int bestScore = Integer.MAX_VALUE;
+
+        for (int i = 0; i < n; i++) {
+            String masked = CsStructuralParser.maskCommentsAndStrings(lines.get(i));
+            for (int c = 0; c < masked.length(); c++) {
+                if (masked.charAt(c) == '{') depth++;
+                else if (masked.charAt(c) == '}') depth = Math.max(0, depth - 1);
+            }
+            int splitPoint = i + 1;
+            if (splitPoint >= lo && splitPoint <= hi) {
+                int distPenalty = Math.abs(splitPoint - mid);
+                int blankBonus = lines.get(i).isBlank() ? -10 : 0;
+                int score = (depth * 25) + distPenalty + blankBonus;
+                if (score < bestScore) {
+                    bestScore = score;
+                    bestIdx = splitPoint;
+                }
+            }
+        }
+        return bestIdx;
+    }
+
+    private void collectFunctionStartLines(CsStructuralParser.ParsedClass cls, List<Integer> out) {
+        for (CsStructuralParser.ParsedFunction fn : cls.functions()) {
+            out.add(fn.startLine());
+        }
+        for (CsStructuralParser.ParsedClass nested : cls.nestedClasses()) {
+            collectFunctionStartLines(nested, out);
+        }
+    }
+
+    private String filterRelevantItemsForStep(String manifest, DiffAndPatchManager.PlanStep step) {
+        if (manifest == null || manifest.isBlank()) return "(None)";
+        String combinedTargetAndGoal = (step.targetName + " " + step.conceptualChange).toLowerCase(Locale.ROOT);
+        Set<String> selected = new LinkedHashSet<>();
+
+        for (String line : manifest.split("\\r?\\n")) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty()) continue;
+
+            Matcher nameMatcher = Pattern.compile("NAME:\\s*([^|]+)").matcher(trimmed);
+            if (nameMatcher.find()) {
+                String symName = nameMatcher.group(1).trim().toLowerCase(Locale.ROOT);
+                String bareSym = symName.contains("(") ? symName.substring(0, symName.indexOf('(')).trim() : symName;
+                if (bareSym.contains(" ")) {
+                    bareSym = bareSym.substring(bareSym.lastIndexOf(' ') + 1).trim();
+                }
+
+                boolean nameMatches = (!symName.isEmpty() && combinedTargetAndGoal.contains(symName))
+                        || (bareSym.length() >= 3 && combinedTargetAndGoal.contains(bareSym));
+                if (nameMatches) {
+                    selected.add(trimmed);
+                }
+            }
+        }
+        return selected.isEmpty() ? "(None)" : String.join("\n", selected);
+    }
+
+    private String filterVerifyFeedbackForStep(String verifyFeedback, DiffAndPatchManager.PlanStep step) {
+        if (verifyFeedback == null || verifyFeedback.isBlank()) return "";
+        List<String> matched = new ArrayList<>();
+        String stepTag = "[FILE: " + step.file + " | STEP: " + step.stepNumber + "]";
+        String fileTag = "[FILE: " + step.file + "]";
+
+        for (String line : verifyFeedback.split("\\r?\\n")) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty()) continue;
+            if (trimmed.startsWith(stepTag)
+                    || trimmed.startsWith(fileTag)
+                    || trimmed.startsWith("[CROSS-FILE]")
+                    || !trimmed.startsWith("[FILE:")) {
+                matched.add(trimmed);
+            }
+        }
+        return String.join("\n", matched);
+    }
+
+    private boolean containsElisionPlaceholder(String code) {
+        return Pattern.compile("(?m)^\\s*(?://|/\\*)\\s*\\.{3}.*$").matcher(code).find();
+    }
+
+    private boolean hasBalancedBraces(DiffAndPatchManager.ActionType actionType, String oldSlice, String newSlice) {
+        String maskedNew = CsStructuralParser.maskCommentsAndStrings(newSlice);
+        long newDiff = maskedNew.chars().filter(c -> c == '{').count() - maskedNew.chars().filter(c -> c == '}').count();
+
+        if (actionType == DiffAndPatchManager.ActionType.MODIFY) {
+            String maskedOld = CsStructuralParser.maskCommentsAndStrings(oldSlice);
+            long oldDiff = maskedOld.chars().filter(c -> c == '{').count() - maskedOld.chars().filter(c -> c == '}').count();
+            return oldDiff == newDiff;
+        }
+        return newDiff == 0;
+    }
+
+    private List<DiffAndPatchManager.PlanStep> cloneSteps(List<DiffAndPatchManager.PlanStep> original) {
+        List<DiffAndPatchManager.PlanStep> copy = new ArrayList<>();
+        for (DiffAndPatchManager.PlanStep s : original) {
+            copy.add(new DiffAndPatchManager.PlanStep(
+                    s.stepNumber, s.actionType, s.file, s.targetName, s.startLine, s.endLine, s.conceptualChange));
+        }
+        return copy;
+    }
+
+    public static Map<Path, String> parsePerFileDiffsFromCombined(Path workspaceDir, String combinedDiffs) {
+        Map<Path, String> map = new LinkedHashMap<>();
+        String[] lines = combinedDiffs.split("\\r?\\n");
+        Path currentPath = null;
+        StringBuilder currentBuilder = null;
+
+        for (String line : lines) {
+            if (line.startsWith("--- ")) {
+                if (currentPath != null && currentBuilder != null) {
+                    String segment = currentBuilder.toString().trim();
+                    map.merge(currentPath, segment, (oldVal, newVal) -> oldVal + "\n" + newVal);
+                }
+                currentBuilder = new StringBuilder();
+                currentBuilder.append(line).append("\n");
+                String rawName = line.substring(4).trim();
+                if (!rawName.equals("/dev/null")) {
+                    if (rawName.startsWith("a/")) rawName = rawName.substring(2);
+                    currentPath = workspaceDir.resolve(rawName).toAbsolutePath().normalize();
+                } else {
+                    currentPath = null;
+                }
+            } else if (line.startsWith("+++ ")) {
+                if (currentBuilder == null) currentBuilder = new StringBuilder();
+                currentBuilder.append(line).append("\n");
+                String rawName = line.substring(4).trim();
+                if (!rawName.equals("/dev/null")) {
+                    if (rawName.startsWith("b/")) rawName = rawName.substring(2);
+                    currentPath = workspaceDir.resolve(rawName).toAbsolutePath().normalize();
+                }
+            } else if (currentBuilder != null) {
+                currentBuilder.append(line).append("\n");
+            }
+        }
+        if (currentPath != null && currentBuilder != null) {
+            String segment = currentBuilder.toString().trim();
+            map.merge(currentPath, segment, (oldVal, newVal) -> oldVal + "\n" + newVal);
+        }
+        return map;
+    }
+}

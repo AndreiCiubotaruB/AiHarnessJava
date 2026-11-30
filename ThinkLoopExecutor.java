@@ -1,11 +1,11 @@
 public class ThinkLoopExecutor {
 
-    private static final int MAX_ACCUMULATED_THOUGHT_CHARS = 3500;
-
     private final LlamaClient llamaClient;
+    private final WorkflowLimits limits;
 
-    public ThinkLoopExecutor(LlamaClient llamaClient) {
+    public ThinkLoopExecutor(LlamaClient llamaClient, WorkflowLimits limits) {
         this.llamaClient = llamaClient;
+        this.limits = limits;
     }
 
     public String executeLoop(String systemPrompt, String initialContext, int maxSteps) {
@@ -13,6 +13,7 @@ public class ThinkLoopExecutor {
         String currentContext = initialContext;
         String lastResponse = "";
         int effectiveSteps = Math.max(1, maxSteps);
+        int maxThoughtChars = limits.getMaxAccumulatedThoughtChars();
 
         for (int step = 1; step <= effectiveSteps; step++) {
             System.out.println("  [Think Loop] Step " + step + "/" + effectiveSteps + "...");
@@ -48,8 +49,9 @@ public class ThinkLoopExecutor {
                     accumulatedThoughts.append("Step ").append(step).append(" Thought: ").append(thought).append("\n");
                 }
 
-                if (accumulatedThoughts.length() > MAX_ACCUMULATED_THOUGHT_CHARS) {
-                    System.out.println("  [Think Loop] Summarizing accumulated internal thoughts to protect context budget...");
+                if (accumulatedThoughts.length() > maxThoughtChars) {
+                    System.out.println("  [Think Loop] Condensing accumulated internal thoughts to respect user limit ("
+                            + maxThoughtChars + " chars)...");
                     String condensed = llamaClient.summarizeInternalContext(
                             "PREVIOUS INTERNAL THOUGHTS",
                             accumulatedThoughts.toString()

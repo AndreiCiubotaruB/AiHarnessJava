@@ -1,20 +1,28 @@
-import java.io.IOException;
+import java.io.*;
+import java.net.HttpURLConnection;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
 
-    private static final int DEFAULT_MAX_TOKENS = 15000;
+    private static final int DEFAULT_MAX_TOKENS = 8192;
     private static final int MAX_HTTP_RETRIES = 6;
     private static final long INITIAL_BACKOFF_MS = 1000;
+    private static final int CONNECT_TIMEOUT_MS = 30_000;
+    private static final int READ_TIMEOUT_MS = 15 * 60 * 1000;
 
-    private final HttpClient client;
     private final String serverUrl;
     private final String modelName;
     private int maxTokens;
+
+    private final AtomicReference<HttpURLConnection> activeConnection = new AtomicReference<>();
+    private final AtomicReference<Thread> activeRequestThread = new AtomicReference<>();
+    private volatile boolean cancelRequested = false;
+    private volatile boolean shuttingDown = false;
 
     public LlamaClient(String serverUrl, String modelName) {
         this(serverUrl, modelName, parseDefaultMaxTokens());
@@ -26,20 +34,19 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
         if (cleanUrl.endsWith("/v1/")) cleanUrl = cleanUrl.substring(0, cleanUrl.length() - 4);
         this.serverUrl = cleanUrl.endsWith("/") ? cleanUrl : cleanUrl + "/";
         this.modelName = modelName;
-        this.maxTokens = Math.max(1024, maxTokens);
-        this.client = HttpClient.newBuilder()
-                .version(HttpClient.Version.HTTP_1_1) // llama-server embeds cpp-httplib (HTTP/1.1 only)
-                .connectTimeout(Duration.ofSeconds(30))
-                .build();
+        this.maxTokens = Math.max(1, maxTokens);
 
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> clearLlamaCache(true)));
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            shuttingDown = true;
+            cancelActiveTask();
+        }, "llama-cancel-hook"));
     }
 
     private static int parseDefaultMaxTokens() {
         String env = System.getenv("LLAMA_MAX_TOKENS");
         if (env != null && !env.isBlank()) {
             try {
-                return Math.max(1024, Integer.parseInt(env.trim()));
+                return Math.max(1, Integer.parseInt(env.trim()));
             } catch (NumberFormatException ignored) {
             }
         }
@@ -51,7 +58,7 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
     }
 
     public void setMaxTokens(int maxTokens) {
-        this.maxTokens = Math.max(1024, maxTokens);
+        this.maxTokens = Math.max(1, maxTokens);
     }
 
     public static class ContextLimitExceededException extends RuntimeException {
@@ -60,18 +67,42 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
         }
     }
 
-    @Override
-    public String summarize(String signature, String prompt) {
-        String system = "You are a C# summarizer. Output a single short sentence explaining what the code does. Do not output code or thinking steps.";
-        // Pass enableThinking=false so Qwen3.5 doesn't burn thousands of tokens inside <think>
-        String raw = chatCompletionInternal(system, prompt, 20000, 0.0, false);
-        return cleanSummaryOutput(raw, signature);
+    public static class UserCancelledException extends RuntimeException {
+        public UserCancelledException(String message) {
+            super(message);
+        }
     }
 
     /**
-     * Condenses internal LLM-generated notes or thoughts (never user-written prompts)
-     * while preserving exact file names, line numbers, symbol names, and constraints.
+     * Immediately aborts any in-flight streaming request (closing the TCP socket so llama-server
+     * stops on the next token) and synchronously sends slot cancel/erase signals.
      */
+    public void cancelActiveTask() {
+        cancelRequested = true;
+
+        HttpURLConnection conn = activeConnection.getAndSet(null);
+        if (conn != null) {
+            try {
+                conn.disconnect();
+            } catch (Exception ignored) {
+            }
+        }
+
+        Thread reqThread = activeRequestThread.getAndSet(null);
+        if (reqThread != null && reqThread != Thread.currentThread()) {
+            reqThread.interrupt();
+        }
+
+        clearLlamaCache(true);
+    }
+
+    @Override
+    public String summarize(String signature, String prompt) {
+        String system = "You are a C# summarizer. Output a single short sentence explaining what the code does. Do not output code or thinking steps.";
+        String raw = chatCompletionInternal(system, prompt, Math.min(2048, this.maxTokens), 0.0, false);
+        return cleanSummaryOutput(raw, signature);
+    }
+
     public String summarizeInternalContext(String label, String content) {
         String system = """
             Condense these internal agent notes into compact factual bullet points.
@@ -82,7 +113,7 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
             """;
         String userPrompt = "=== " + label + " ===\n" + content;
         String raw = chatCompletionInternal(system, userPrompt, Math.min(4096, maxTokens), 0.0, false);
-        String cleaned = raw.replaceAll("(?s)<think>.*?</think>", "").trim();
+        String cleaned = stripThinkBlocks(raw);
         return cleaned.isBlank() ? content : cleaned;
     }
 
@@ -95,68 +126,219 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
         return chatCompletionInternal(systemPrompt, userPrompt, this.maxTokens, 0.1, true);
     }
 
+    public String chatCompletionNoThink(String systemPrompt, String userPrompt) {
+        String raw = chatCompletionInternal(systemPrompt, userPrompt, this.maxTokens, 0.0, false);
+        return stripThinkBlocks(raw);
+    }
+
     private String chatCompletionInternal(String systemPrompt, String userPrompt,
                                           int requestMaxTokens, double temperature, boolean enableThinking) {
-        String jsonPayload = buildChatJson(systemPrompt, userPrompt, requestMaxTokens, temperature, enableThinking);
+        if (shuttingDown) {
+            throw new UserCancelledException("JVM shutting down.");
+        }
+        cancelRequested = false;
+
+        // Print the exact context sent to the LLM instead of the raw JSON response payload
+        System.out.println("\n=== CONTEXT SENT TO LLM (enable_thinking=" + enableThinking + ", max_tokens=" + requestMaxTokens + ") ===");
+        System.out.println("--- SYSTEM PROMPT ---");
+        System.out.println(systemPrompt);
+        System.out.println("--- USER CONTEXT ---");
+        System.out.println(userPrompt);
+        System.out.println("===========================================================================\n");
+
+        String jsonPayload = buildChatJson(systemPrompt, userPrompt, requestMaxTokens, temperature, enableThinking, true);
+        byte[] payloadBytes = jsonPayload.getBytes(StandardCharsets.UTF_8);
         long backoffMs = INITIAL_BACKOFF_MS;
 
-        for (int attempt = 1; attempt <= MAX_HTTP_RETRIES; attempt++) {
-            try {
-                HttpRequest request = HttpRequest.newBuilder()
-                        .uri(URI.create(serverUrl + "v1/chat/completions"))
-                        .header("Content-Type", "application/json")
-                        .timeout(Duration.ofMinutes(15))
-                        .POST(HttpRequest.BodyPublishers.ofString(jsonPayload))
-                        .build();
+        Thread stopWatcher = startConsoleStopWatcher();
 
-                HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-
-                if (response.statusCode() == 200) {
-                    return extractContentFromJson(response.body());
+        try {
+            for (int attempt = 1; attempt <= MAX_HTTP_RETRIES; attempt++) {
+                if (cancelRequested || shuttingDown || Thread.currentThread().isInterrupted()) {
+                    throw new UserCancelledException("LLM request cancelled by user.");
                 }
 
-                if (response.statusCode() == 400 && isContextLimitError(response.body())) {
-                    throw new ContextLimitExceededException("LLM context limit exceeded (HTTP 400): " + response.body());
-                }
-
-                System.err.printf("%n[LlamaClient] HTTP %d on attempt %d/%d (%s).%n",
-                        response.statusCode(), attempt, MAX_HTTP_RETRIES, response.body());
-
-            } catch (ContextLimitExceededException e) {
-                throw e;
-            } catch (IOException e) {
-                System.err.printf("%n[LlamaClient] Connection error on attempt %d/%d: %s%n",
-                        attempt, MAX_HTTP_RETRIES, e.getMessage());
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new RuntimeException("Interrupted while waiting for llama-server", e);
-            } finally {
-                clearLlamaCache(true);
-            }
-
-            if (attempt < MAX_HTTP_RETRIES) {
-                System.out.printf("[LlamaClient] Waiting %d ms for single slot to free up before retry...%n", backoffMs);
+                HttpURLConnection conn = null;
+                activeRequestThread.set(Thread.currentThread());
                 try {
-                    Thread.sleep(backoffMs);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    throw new RuntimeException("Retry sleep interrupted", ie);
+                    conn = (HttpURLConnection) URI.create(serverUrl + "v1/chat/completions").toURL().openConnection();
+                    conn.setRequestMethod("POST");
+                    conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                    conn.setReadTimeout(READ_TIMEOUT_MS);
+                    conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                    conn.setRequestProperty("Accept", "text/event-stream");
+                    conn.setRequestProperty("Connection", "close");
+                    conn.setDoOutput(true);
+                    activeConnection.set(conn);
+
+                    try (OutputStream os = conn.getOutputStream()) {
+                        os.write(payloadBytes);
+                        os.flush();
+                    }
+
+                    int statusCode = conn.getResponseCode();
+                    if (statusCode == 200) {
+                        return readStreamingResponse(conn);
+                    }
+
+                    String errorBody = readStreamFully(conn.getErrorStream());
+                    if (statusCode == 400 && isContextLimitError(errorBody)) {
+                        throw new ContextLimitExceededException("LLM context limit exceeded (HTTP 400): " + errorBody);
+                    }
+
+                    System.err.printf("%n[LlamaClient] HTTP %d on attempt %d/%d (%s).%n",
+                            statusCode, attempt, MAX_HTTP_RETRIES, errorBody);
+
+                } catch (ContextLimitExceededException | UserCancelledException e) {
+                    throw e;
+                } catch (IOException e) {
+                    if (cancelRequested || shuttingDown || Thread.currentThread().isInterrupted()) {
+                        throw new UserCancelledException("LLM request cancelled by user.");
+                    }
+                    System.err.printf("%n[LlamaClient] Connection error on attempt %d/%d: %s%n",
+                            attempt, MAX_HTTP_RETRIES, e.getMessage());
+                } finally {
+                    activeConnection.compareAndSet(conn, null);
+                    activeRequestThread.compareAndSet(Thread.currentThread(), null);
+                    if (conn != null) {
+                        try {
+                            conn.disconnect();
+                        } catch (Exception ignored) {
+                        }
+                    }
                 }
-                backoffMs = Math.min(backoffMs * 2, 16000);
+
+                if (cancelRequested || shuttingDown) {
+                    throw new UserCancelledException("LLM request cancelled by user.");
+                }
+
+                if (attempt < MAX_HTTP_RETRIES) {
+                    System.out.printf("[LlamaClient] Waiting %d ms before retry...%n", backoffMs);
+                    try {
+                        Thread.sleep(backoffMs);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new UserCancelledException("Retry sleep interrupted by user.");
+                    }
+                    backoffMs = Math.min(backoffMs * 2, 16000);
+                }
+            }
+        } finally {
+            if (stopWatcher != null) {
+                stopWatcher.interrupt();
             }
         }
 
         throw new RuntimeException("Failed to communicate with llama-server after " + MAX_HTTP_RETRIES + " attempts.");
     }
 
+    /**
+     * Reads SSE chunks from llama-server. Because streaming is active, disconnecting the socket
+     * on Ctrl+C or typing 'stop' makes llama-server detect broken pipe on the very next token.
+     */
+    private String readStreamingResponse(HttpURLConnection conn) throws IOException {
+        StringBuilder contentBuilder = new StringBuilder();
+        StringBuilder reasoningBuilder = new StringBuilder();
+        boolean hitLengthLimit = false;
+
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (cancelRequested || shuttingDown || Thread.currentThread().isInterrupted()) {
+                    throw new UserCancelledException("LLM request cancelled by user.");
+                }
+                String trimmed = line.trim();
+                if (!trimmed.startsWith("data:")) {
+                    continue;
+                }
+                String data = trimmed.substring(5).trim();
+                if (data.equals("[DONE]")) {
+                    break;
+                }
+
+                if (data.contains("\"finish_reason\":\"length\"") || data.contains("\"finish_reason\": \"length\"")) {
+                    hitLengthLimit = true;
+                }
+
+                String deltaContent = extractJsonStringField(data, "\"content\"");
+                if (deltaContent != null) {
+                    contentBuilder.append(deltaContent);
+                }
+
+                String deltaReasoning = extractJsonStringField(data, "\"reasoning_content\"");
+                if (deltaReasoning != null) {
+                    reasoningBuilder.append(deltaReasoning);
+                }
+            }
+        }
+
+        if (hitLengthLimit) {
+            throw new ContextLimitExceededException(
+                    "LLM answer stopped because context/token limit was reached (finish_reason=length).");
+        }
+
+        String finalContent = contentBuilder.toString();
+        if (reasoningBuilder.length() > 0 && !finalContent.contains("<think>")) {
+            return "<think>\n" + reasoningBuilder + "\n</think>\n" + finalContent;
+        }
+        return finalContent;
+    }
+
+    /**
+     * Allows the user to type 'stop' + Enter during any active LLM call to immediately
+     * abort llama-server generation and trigger the stage revert flow cleanly.
+     */
+    private Thread startConsoleStopWatcher() {
+        Thread watcher = new Thread(() -> {
+            try {
+                while (!Thread.currentThread().isInterrupted() && !cancelRequested && !shuttingDown) {
+                    if (System.in.available() > 0) {
+                        StringBuilder line = new StringBuilder();
+                        while (System.in.available() > 0) {
+                            int b = System.in.read();
+                            if (b == -1 || b == '\n') break;
+                            if (b != '\r') line.append((char) b);
+                        }
+                        String cmd = line.toString().trim();
+                        if (cmd.equalsIgnoreCase("stop") || cmd.equalsIgnoreCase("cancel")) {
+                            System.out.println("\n[User Stop Requested] Sending stop signal to llama-server...");
+                            cancelActiveTask();
+                            return;
+                        }
+                    }
+                    Thread.sleep(150);
+                }
+            } catch (Exception ignored) {
+            }
+        }, "console-stop-watcher");
+        watcher.setDaemon(true);
+        watcher.start();
+        return watcher;
+    }
+
+    private String readStreamFully(InputStream stream) throws IOException {
+        if (stream == null) return "";
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) {
+                sb.append(line).append('\n');
+            }
+            return sb.toString().trim();
+        }
+    }
+
     private String buildChatJson(String systemPrompt, String userPrompt,
-                                 int requestMaxTokens, double temperature, boolean enableThinking) {
+                                 int requestMaxTokens, double temperature,
+                                 boolean enableThinking, boolean stream) {
         String sysEscaped = escapeJson(systemPrompt);
         String usrEscaped = escapeJson(userPrompt);
 
-        return String.format(java.util.Locale.US, """
+        return String.format(Locale.US, """
             {
               "model": "%s",
+              "stream": %s,
               "temperature": %.1f,
               "frequency_penalty": 0.8,
               "presence_penalty": 0.5,
@@ -167,48 +349,36 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
                 {"role": "user", "content": "%s"}
               ]
             }
-            """, modelName, temperature, requestMaxTokens, enableThinking ? "true" : "false", sysEscaped, usrEscaped);
+            """, modelName, stream ? "true" : "false", temperature, requestMaxTokens,
+                enableThinking ? "true" : "false", sysEscaped, usrEscaped);
     }
 
     private boolean isContextLimitError(String body) {
         if (body == null) return false;
-        String lower = body.toLowerCase();
+        String lower = body.toLowerCase(Locale.ROOT);
         return lower.contains("exceeds the available context size")
                 || lower.contains("exceed_context_size")
                 || lower.contains("context size")
                 || lower.contains("n_ctx");
     }
 
-    private String extractContentFromJson(String json) {
-        System.out.println("\n=== RAW LLM JSON PAYLOAD ===");
-
-        if (json.contains("\"finish_reason\":\"length\"") || json.contains("\"finish_reason\": \"length\"")) {
-            throw new ContextLimitExceededException("LLM answer stopped because context/token limit was reached (finish_reason=length).");
-        }
-
-        if (json.length() > 1500) {
-            System.out.println(json.substring(0, 750) + "\n...[TRUNCATED]...\n" + json.substring(json.length() - 750));
-        } else {
-            System.out.println(json);
-        }
-        System.out.println("============================\n");
-
-        String search = "\"content\"";
+    private String extractJsonStringField(String json, String fieldKey) {
         int startIdx = 0;
         String lastMatch = null;
 
         while (true) {
-            int contentIdx = json.indexOf(search, startIdx);
-            if (contentIdx == -1) break;
+            int keyIdx = json.indexOf(fieldKey, startIdx);
+            if (keyIdx == -1) break;
 
-            int colonIdx = json.indexOf(':', contentIdx + search.length());
+            int colonIdx = json.indexOf(':', keyIdx + fieldKey.length());
             if (colonIdx != -1) {
-                int quoteIdx = json.indexOf('"', colonIdx);
-                if (quoteIdx != -1) {
+                int i = colonIdx + 1;
+                while (i < json.length() && Character.isWhitespace(json.charAt(i))) i++;
+                if (i < json.length() && json.charAt(i) == '"') {
                     StringBuilder sb = new StringBuilder();
                     boolean escaped = false;
-                    for (int i = quoteIdx + 1; i < json.length(); i++) {
-                        char c = json.charAt(i);
+                    for (int j = i + 1; j < json.length(); j++) {
+                        char c = json.charAt(j);
                         if (escaped) {
                             sb.append(c);
                             escaped = false;
@@ -224,18 +394,20 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
                     }
                 }
             }
-            startIdx = contentIdx + search.length();
+            startIdx = keyIdx + fieldKey.length();
         }
 
-        if (lastMatch != null) {
-            return unescapeJson(lastMatch);
-        }
-        return "";
+        return (lastMatch != null) ? unescapeJson(lastMatch) : null;
+    }
+
+    private String stripThinkBlocks(String raw) {
+        if (raw == null) return "";
+        return raw.replaceAll("(?s)<think>.*?</think>", "").trim();
     }
 
     private String cleanSummaryOutput(String rawSummary, String signature) {
         if (rawSummary == null) rawSummary = "";
-        String clean = rawSummary.replaceAll("(?s)<think>.*?</think>", "").trim();
+        String clean = stripThinkBlocks(rawSummary);
         clean = clean.replaceAll("(?si)Thinking Process:.*?(?=\\n\\n|\\z)", "").trim();
         clean = clean.replaceFirst("^(\"?.*?\"?\\s*:\\s*)", "").trim();
         clean = clean.replaceAll("^[\"']+|[\"']+$", "").trim();
@@ -251,17 +423,26 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
         return "Executes " + fallbackName + " logic.";
     }
 
+    /**
+     * Synchronously queries active slots and sends stop/erase signals (works when llama-server
+     * is started with --slots, and completes reliably inside JVM shutdown hooks).
+     */
     public void clearLlamaCache(boolean silent) {
         try {
             if (!silent) {
-                System.out.print("\n[System] Sending cache clear signal to llama-server to free RAM... ");
+                System.out.print("\n[System] Sending stop/cache-clear signal to llama-server... ");
             }
             String base = serverUrl.endsWith("/") ? serverUrl.substring(0, serverUrl.length() - 1) : serverUrl;
-            for (int slotId = 0; slotId < 8; slotId++) {
-                sendSlotAction(base + "/slots/" + slotId + "?action=cancel", "POST");
-                sendSlotAction(base + "/slots/" + slotId + "?action=erase", "POST");
-                sendSlotAction(base + "/slots/" + slotId + "?action=clear", "DELETE");
+            List<Integer> slotIds = querySlotIds(base);
+            if (slotIds.isEmpty()) {
+                slotIds = List.of(0, 1);
             }
+
+            for (int slotId : slotIds) {
+                sendSlotAction(base + "/slots/" + slotId + "?action=erase", "POST");
+                sendSlotAction(base + "/slots/" + slotId + "?action=cancel", "POST");
+            }
+
             if (!silent) {
                 System.out.println("Done.");
             }
@@ -272,18 +453,51 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
         }
     }
 
-    private void sendSlotAction(String url, String method) {
+    private List<Integer> querySlotIds(String base) {
+        List<Integer> ids = new ArrayList<>();
+        HttpURLConnection conn = null;
         try {
-            HttpRequest.Builder b = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .timeout(Duration.ofSeconds(1));
-            if ("POST".equals(method)) {
-                b.POST(HttpRequest.BodyPublishers.noBody());
-            } else {
-                b.DELETE();
+            conn = (HttpURLConnection) URI.create(base + "/slots").toURL().openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(400);
+            conn.setReadTimeout(500);
+            if (conn.getResponseCode() == 200) {
+                String body = readStreamFully(conn.getInputStream());
+                Matcher m = Pattern.compile("\"id\"\\s*:\\s*(\\d+)").matcher(body);
+                Set<Integer> unique = new LinkedHashSet<>();
+                while (m.find()) {
+                    unique.add(Integer.parseInt(m.group(1)));
+                }
+                ids.addAll(unique);
             }
-            client.send(b.build(), HttpResponse.BodyHandlers.discarding());
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }
+        }
+        return ids;
+    }
+
+    private void sendSlotAction(String url, String method) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) URI.create(url).toURL().openConnection();
+            conn.setRequestMethod(method);
+            conn.setConnectTimeout(400);
+            conn.setReadTimeout(500);
+            if ("POST".equals(method)) {
+                conn.setDoOutput(true);
+                conn.setFixedLengthStreamingMode(0);
+                conn.getOutputStream().close();
+            }
+            conn.getResponseCode();
+        } catch (Exception ignored) {
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }
+        }
     }
 
     private String escapeJson(String input) {
@@ -307,6 +521,19 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
                     case 't' -> sb.append('\t');
                     case '"' -> sb.append('"');
                     case '\\' -> sb.append('\\');
+                    case 'u' -> {
+                        if (i + 4 < input.length()) {
+                            String hex = input.substring(i + 1, i + 5);
+                            try {
+                                sb.append((char) Integer.parseInt(hex, 16));
+                                i += 4;
+                            } catch (NumberFormatException e) {
+                                sb.append("\\u");
+                            }
+                        } else {
+                            sb.append("\\u");
+                        }
+                    }
                     default -> sb.append(next);
                 }
             } else {

@@ -3,13 +3,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
+import java.util.Optional;
 import java.util.Scanner;
 
 public class MainCli {
 
     private static final String DEFAULT_SERVER_URL = "http://127.0.0.1:8080";
     private static final String DEFAULT_MODEL_NAME = "local-model";
-    private static final int DEFAULT_MAX_STEPS = 3;
 
     public static void main(String[] args) {
         String serverUrl = System.getenv().getOrDefault("LLAMA_SERVER_URL", DEFAULT_SERVER_URL);
@@ -92,6 +92,10 @@ public class MainCli {
                 InteractionController.ping();
                 System.out.print("Enter target folder path: ");
                 Path folder = Paths.get(scanner.nextLine().trim()).toAbsolutePath().normalize();
+                InteractionController ic = new InteractionController(scanner);
+                WorkflowLimits limits = ic.askAllLimits(WorkflowLimits.defaults(llamaClient.getMaxTokens()));
+                llamaClient.setMaxTokens(limits.getMaxTokens());
+                summarizer.setMaxCharsForLlmSlice(limits.getMaxSummarizerSliceChars());
                 summarizer.summarizeFolder(folder);
                 System.out.println("Done! Summaries saved to " + folder.resolve("SummarizedCS"));
                 InteractionController.ping();
@@ -100,6 +104,10 @@ public class MainCli {
                 InteractionController.ping();
                 System.out.print("Enter .cs file path: ");
                 Path file = Paths.get(scanner.nextLine().trim()).toAbsolutePath().normalize();
+                InteractionController ic = new InteractionController(scanner);
+                WorkflowLimits limits = ic.askAllLimits(WorkflowLimits.defaults(llamaClient.getMaxTokens()));
+                llamaClient.setMaxTokens(limits.getMaxTokens());
+                summarizer.setMaxCharsForLlmSlice(limits.getMaxSummarizerSliceChars());
                 summarizer.summarizeFile(file);
                 System.out.println("Done! Summary saved to " + file.getParent().resolve("SummarizedCS"));
                 InteractionController.ping();
@@ -126,15 +134,12 @@ public class MainCli {
         InteractionController interaction = new InteractionController(scanner);
         AgentWorkflowEngine engine = new AgentWorkflowEngine(workspace, llamaClient, scanner);
 
-        // Offer revert flow immediately if an interrupted run left active diffs on disk
         engine.checkAndHandleOrphanedDiffs();
 
-        int maxSteps = interaction.askMaxSteps(DEFAULT_MAX_STEPS);
         List<Integer> availableStages = engine.detectAvailableResumeStages();
-
         if (!availableStages.isEmpty()) {
             System.out.println("\nDetected saved resume stages:");
-            System.out.println("  0 - Start Fresh (clear saved state)");
+            System.out.println("  0 - Start Fresh (clear saved state & configure limits)");
             for (int stageNum : availableStages) {
                 System.out.printf("  %d - %s%n", stageNum, engine.getStageDisplayName(stageNum));
             }
@@ -155,10 +160,22 @@ public class MainCli {
             }
 
             if (selectedStage != 0) {
-                engine.resumeWorkflow(selectedStage, maxSteps);
+                Optional<WorkflowLimits> savedLimits = engine.loadSavedLimits();
+                WorkflowLimits limits;
+                if (savedLimits.isPresent()) {
+                    limits = savedLimits.get();
+                    System.out.println("\nRestored saved workflow limits:");
+                    System.out.println(limits.formatSummary());
+                } else {
+                    System.out.println("\nNo saved limits found for this state. Please configure limits:");
+                    limits = interaction.askAllLimits(WorkflowLimits.defaults(llamaClient.getMaxTokens()));
+                }
+                engine.resumeWorkflow(selectedStage, limits);
                 return;
             }
         }
+
+        WorkflowLimits limits = interaction.askAllLimits(WorkflowLimits.defaults(llamaClient.getMaxTokens()));
 
         InteractionController.ping();
         System.out.print("\n[Stage 1] Enter your initial code change prompt:\n> ");
@@ -168,7 +185,7 @@ public class MainCli {
             return;
         }
 
-        engine.runWorkflow(initialPrompt, maxSteps);
+        engine.runWorkflow(initialPrompt, limits);
     }
 
     private static void printHelp() {

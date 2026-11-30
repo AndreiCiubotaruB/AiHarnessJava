@@ -1,0 +1,342 @@
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+
+public abstract class AbstractWorkflowStage<I, O> {
+
+    public static class StageAbortException extends RuntimeException {
+        public StageAbortException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    protected final Path workspaceDir;
+    protected final LlamaClient llamaClient;
+    protected final ThinkLoopExecutor thinkLoop;
+    protected final DiffAndPatchManager diffManager;
+    protected final InteractionController interaction;
+    protected final WorkflowLimits limits;
+    protected final Set<Path> activeTrackedFiles;
+    protected final Path limitsFilePath;
+
+    protected AbstractWorkflowStage(
+            Path workspaceDir,
+            LlamaClient llamaClient,
+            ThinkLoopExecutor thinkLoop,
+            DiffAndPatchManager diffManager,
+            InteractionController interaction,
+            WorkflowLimits limits,
+            Set<Path> activeTrackedFiles,
+            Path limitsFilePath) {
+        this.workspaceDir = workspaceDir;
+        this.llamaClient = llamaClient;
+        this.thinkLoop = thinkLoop;
+        this.diffManager = diffManager;
+        this.interaction = interaction;
+        this.limits = limits;
+        this.activeTrackedFiles = activeTrackedFiles;
+        this.limitsFilePath = limitsFilePath;
+    }
+
+    public abstract int getStageNumber();
+
+    public abstract String getStageName();
+
+    protected abstract O runStageLogic(I input) throws IOException;
+
+    /**
+     * Stage-specific recovery when the LLM returns a ContextLimitExceededException.
+     * Implementations split context without dropping required information.
+     */
+    protected abstract O handleContextLimitExceeded(
+            I input,
+            LlamaClient.ContextLimitExceededException ex,
+            int splitDepth) throws IOException;
+
+    /**
+     * Template method: executes stage logic with unified context-limit splitting
+     * and crash/error handling.
+     */
+    public final O execute(I input) throws IOException {
+        int splitDepth = 0;
+        LlamaClient.ContextLimitExceededException lastContextEx = null;
+
+        while (true) {
+            try {
+                if (splitDepth == 0) {
+                    return runStageLogic(input);
+                }
+                return handleContextLimitExceeded(input, lastContextEx, splitDepth);
+            } catch (LlamaClient.ContextLimitExceededException cle) {
+                splitDepth++;
+                if (splitDepth <= limits.getMaxContextSplitDepth()) {
+                    System.err.printf(
+                            "%n[Stage %d: %s] Context limit exceeded (%s). Running stage-specific split recovery (depth %d/%d)...%n",
+                            getStageNumber(), getStageName(), cle.getMessage(), splitDepth, limits.getMaxContextSplitDepth());
+                    lastContextEx = cle;
+                    continue;
+                }
+                int extra = interaction.awaitLimitIncreaseGate(
+                        "Stage " + getStageNumber() + " (" + getStageName() + ") Context Split Depth",
+                        limits.getMaxContextSplitDepth());
+                if (extra > 0) {
+                    limits.setMaxContextSplitDepth(limits.getMaxContextSplitDepth() + extra);
+                    persistLimitsQuietly();
+                    lastContextEx = cle;
+                    continue;
+                }
+                return handleError(input, cle);
+            } catch (StageAbortException sae) {
+                throw sae;
+            } catch (Throwable t) {
+                return handleError(input, t);
+            }
+        }
+    }
+
+    /**
+     * Unified crash/error handler inherited by all stages.
+     * Dispatches context-limit errors if invoked directly, triggers revert confirmation
+     * if any file changes exist on disk, and pings the user before aborting.
+     */
+    protected O handleError(I input, Throwable error) throws IOException {
+        if (error instanceof LlamaClient.ContextLimitExceededException cle
+                && limits.getMaxContextSplitDepth() > 0) {
+            System.err.printf("%n[Stage %d: %s] Context limit could not be resolved within split depth %d: %s%n",
+                    getStageNumber(), getStageName(), limits.getMaxContextSplitDepth(), cle.getMessage());
+        } else {
+            System.err.printf("%n[Stage %d: %s - ERROR]: %s%n",
+                    getStageNumber(), getStageName(),
+                    (error.getMessage() != null && !error.getMessage().isBlank())
+                            ? error.getMessage()
+                            : error.getClass().getSimpleName());
+        }
+
+        Set<Path> toCheck = new LinkedHashSet<>(activeTrackedFiles);
+        try {
+            toCheck.addAll(diffManager.findOrphanedDiffFiles(workspaceDir));
+        } catch (IOException ignored) {
+        }
+
+        if (!toCheck.isEmpty() && hasActiveDiffs(toCheck)) {
+            String reason = String.format("Stage %d (%s) stopped due to error: %s",
+                    getStageNumber(), getStageName(),
+                    (error.getMessage() != null && !error.getMessage().isBlank())
+                            ? error.getMessage()
+                            : error.getClass().getSimpleName());
+            boolean shouldRevert = interaction.awaitConfirmRevertGate(reason);
+            if (shouldRevert) {
+                diffManager.rollback(toCheck);
+            } else {
+                System.out.println("User chose not to revert. Current file changes retained.");
+            }
+            activeTrackedFiles.clear();
+        }
+
+        interaction.notifyWorkflowEnded(String.format("Stage %d (%s) ended due to error.", getStageNumber(), getStageName()));
+        throw new StageAbortException("Stage " + getStageNumber() + " (" + getStageName() + ") aborted.", error);
+    }
+
+    protected boolean hasActiveDiffs(Set<Path> files) {
+        for (Path f : files) {
+            if (Files.exists(diffManager.getDiffPath(f))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    protected void persistLimitsQuietly() {
+        if (limitsFilePath == null) return;
+        try {
+            limits.save(limitsFilePath);
+        } catch (IOException ignored) {
+        }
+    }
+
+    private int findNearestBoundary(String text, String delim, int lo, int hi, int target) {
+        int best = -1;
+        int bestDist = Integer.MAX_VALUE;
+        int idx = text.indexOf(delim, lo);
+        while (idx != -1 && idx <= hi) {
+            int candidate = idx + delim.length();
+            int dist = Math.abs(candidate - target);
+            if (dist < bestDist) {
+                bestDist = dist;
+                best = candidate;
+            }
+            idx = text.indexOf(delim, idx + 1);
+        }
+        return best;
+    }
+
+    protected String extractField(String text, String prefix) {
+        if (text == null) return "";
+        for (String line : text.split("\\r?\\n")) {
+            if (line.trim().startsWith(prefix)) {
+                return line.trim().substring(prefix.length()).trim();
+            }
+        }
+        return "";
+    }
+
+    protected String extractBlockAfter(String text, String header) {
+        if (text == null) return "";
+        int idx = text.indexOf(header);
+        if (idx == -1) return "";
+        return text.substring(idx + header.length()).trim();
+    }
+
+    protected String extractBetween(String text, String startMarker, String endMarker) {
+        if (text == null) return "";
+        int s = text.indexOf(startMarker);
+        int e = text.indexOf(endMarker);
+        if (s == -1 || e == -1 || e <= s) return text.trim();
+        return text.substring(s + startMarker.length(), e).trim();
+    }
+
+    protected String ensureCsExtension(String fileName) {
+        String lower = fileName.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".cs") || lower.endsWith(".summary")) {
+            return fileName;
+        }
+        return fileName + ".cs";
+    }
+
+    protected static boolean isSummaryPath(String path) {
+        String lower = path.toLowerCase(Locale.ROOT);
+        return lower.endsWith(".summary") || lower.contains("summarizedcs");
+    }
+
+    protected String readLinesSlice(Path file, int startLine, int endLine) throws IOException {
+        if (!Files.exists(file)) return "";
+        List<String> all = Files.readAllLines(file);
+        if (all.isEmpty()) return "";
+
+        int minLine = Math.min(startLine, endLine);
+        int maxLine = Math.max(startLine, endLine);
+        if (minLine > all.size()) return "";
+
+        int s = Math.max(0, Math.min(minLine - 1, all.size() - 1));
+        int e = Math.max(s + 1, Math.min(all.size(), maxLine));
+        return String.join("\n", all.subList(s, e));
+    }
+
+    protected String readNumberedLinesSlice(Path file, int startLine, int endLine) throws IOException {
+        if (!Files.exists(file)) return "[File not found: " + file.getFileName() + "]";
+        List<String> all = Files.readAllLines(file);
+        if (all.isEmpty()) return "[File is empty]";
+
+        int minLine = Math.max(1, Math.min(startLine, endLine));
+        int maxLine = Math.min(all.size(), Math.max(startLine, endLine));
+        if (minLine > all.size()) {
+            return "[Requested lines exceed EOF (" + all.size() + " lines)]";
+        }
+
+        StringBuilder sb = new StringBuilder();
+        for (int lineNum = minLine; lineNum <= maxLine; lineNum++) {
+            sb.append(lineNum).append(": ").append(all.get(lineNum - 1)).append("\n");
+        }
+        return sb.toString().trim();
+    }
+
+    protected String readContextWindow(Path file, int startLine, int endLine) throws IOException {
+        if (!Files.exists(file) || endLine < 1 || endLine < startLine) return "";
+        List<String> all = Files.readAllLines(file);
+        if (all.isEmpty() || startLine > all.size()) return "";
+        int s = Math.max(0, startLine - 1);
+        int e = Math.min(all.size(), endLine);
+        if (s >= e) return "";
+        return String.join("\n", all.subList(s, e));
+    }
+
+    protected List<String> splitTextInHalfLossless(String text) {
+        if (text == null || text.length() < 2) {
+            return List.of(text == null ? "" : text);
+        }
+        int mid = text.length() / 2;
+        int searchRadius = Math.max(20, text.length() / 4);
+        int lo = Math.max(1, mid - searchRadius);
+        int hi = Math.min(text.length() - 1, mid + searchRadius);
+
+        int splitIdx = findNearestBoundary(text, "\n\n", lo, hi, mid);
+        if (splitIdx == -1) splitIdx = findNearestBoundary(text, "\n", lo, hi, mid);
+        if (splitIdx == -1) splitIdx = findNearestBoundary(text, ". ", lo, hi, mid);
+        if (splitIdx == -1) splitIdx = findNearestBoundary(text, " ", lo, hi, mid);
+        if (splitIdx == -1) splitIdx = mid;
+
+        String left = text.substring(0, splitIdx).trim();
+        String right = text.substring(splitIdx).trim();
+        if (left.isEmpty() || right.isEmpty()) {
+            left = text.substring(0, mid);
+            right = text.substring(mid);
+        }
+
+        int overlapStart = Math.max(0, splitIdx - Math.min(160, splitIdx / 3));
+        int cleanOverlap = text.indexOf(' ', overlapStart);
+        if (cleanOverlap != -1 && cleanOverlap < splitIdx) {
+            overlapStart = cleanOverlap + 1;
+        }
+        String overlapSnippet = text.substring(overlapStart, splitIdx).trim();
+        if (!overlapSnippet.isEmpty() && overlapSnippet.length() < right.length()) {
+            right = "[...continued after: \"" + overlapSnippet + "\"]\n" + right;
+        }
+
+        return List.of(left, right);
+    }
+
+    protected int findCodeCutBeforeFunction(List<String> lines, int startIdx, int maxEndIdx) {
+        int boundedEnd = Math.min(lines.size() - 1, maxEndIdx);
+        if (boundedEnd <= startIdx) {
+            return boundedEnd;
+        }
+
+        int depth = 0;
+        Deque<Integer> openHeaderLineStack = new ArrayDeque<>();
+        int lastDeclCandidate = startIdx;
+
+        for (int i = startIdx; i <= boundedEnd; i++) {
+            String raw = lines.get(i);
+            String trimmed = raw.trim();
+            String masked = CsStructuralParser.maskCommentsAndStrings(raw);
+
+            if (depth <= 1 && !trimmed.isEmpty() && !trimmed.startsWith("{") && !trimmed.startsWith("}")) {
+                if (trimmed.contains("(") && !trimmed.endsWith(";")) {
+                    lastDeclCandidate = i;
+                }
+            }
+
+            for (int c = 0; c < masked.length(); c++) {
+                char ch = masked.charAt(c);
+                if (ch == '{') {
+                    depth++;
+                    openHeaderLineStack.push(lastDeclCandidate);
+                } else if (ch == '}') {
+                    depth = Math.max(0, depth - 1);
+                    if (!openHeaderLineStack.isEmpty()) {
+                        openHeaderLineStack.pop();
+                    }
+                    lastDeclCandidate = i + 1;
+                }
+            }
+        }
+
+        if (!openHeaderLineStack.isEmpty()) {
+            int enclosingFuncStart = openHeaderLineStack.peekLast();
+            if (enclosingFuncStart > startIdx) {
+                return enclosingFuncStart - 1;
+            }
+
+            for (int i = boundedEnd; i > startIdx; i--) {
+                String t = lines.get(i).trim();
+                if (t.equals("}") || t.endsWith(";")) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        return boundedEnd;
+    }
+}
