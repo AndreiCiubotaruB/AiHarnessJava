@@ -1,0 +1,10 @@
+/test/setuid_exec/file_18.sh
+/test/setuid_exec/file_3.sh
+/test/setuid_exec/file_6.sh
+/test/setuid_exec/file_30.sh
+/test/setuid_exec/file_9.sh
+/test/setuid_exec/file_15.sh
+/test/setuid_exec/file_24.sh
+/test/setuid_exec/file_27.sh
+/test/setuid_exec/file_12.sh
+/test/setuid_exec/file_21.sh
