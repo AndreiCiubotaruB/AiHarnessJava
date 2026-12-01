@@ -12,13 +12,9 @@ public class SummarizerEngine {
     private static final int DEFAULT_CHARS_FOR_LLM_SLICE = 12000;
 
     private static final Pattern FILE_HEADER_PATTERN = Pattern.compile("^=== FILE:\\s*([^\\s(]+)");
-    private static final Pattern CLASS_HEADER_PATTERN = Pattern.compile("^\\s*\\[(CLASS|STRUCT|RECORD|INTERFACE)\\]\\s+(\\S+)\\s+\\[Lines\\s+(\\d+)-(\\d+)\\]");
-    private static final Pattern ENUM_HEADER_PATTERN = Pattern.compile("^\\s*\\[ENUM\\]\\s+(\\S+)\\s+\\[Lines\\s+(\\d+)-(\\d+)\\]");
-
-    public interface LlamaSummarizer {
-        String summarize(String signature, String prompt);
-        void clearCache();
-    }
+    private static final Pattern TOP_CLASS_HEADER_PATTERN = Pattern.compile("^\\[(CLASS|STRUCT|RECORD|INTERFACE)\\]\\s+(\\S+)\\s+\\[Lines\\s+(\\d+)-(\\d+)\\]");
+    private static final Pattern ANY_CLASS_HEADER_PATTERN = Pattern.compile("^\\s*\\[(CLASS|STRUCT|RECORD|INTERFACE)\\]\\s+(\\S+)\\s+\\[Lines\\s+(\\d+)-(\\d+)\\]");
+    private static final Pattern TOP_ENUM_HEADER_PATTERN = Pattern.compile("^\\[ENUM\\]\\s+(\\S+)\\s+\\[Lines\\s+(\\d+)-(\\d+)\\]");
 
     public record ParsedSummaryClass(
             String type,
@@ -28,7 +24,13 @@ public class SummarizerEngine {
             String summaryText,
             String headerAndSummary,
             String fullClassText,
-            List<String> memberEntries) {}
+            List<String> memberEntries,
+            List<String> nestedSymbolNames) {}
+
+    public interface LlamaSummarizer {
+        String summarize(String signature, String prompt);
+        void clearCache();
+    }
 
     public record ParsedSummaryFile(
             String fileHeader,
@@ -156,10 +158,10 @@ public class SummarizerEngine {
 
         sb.append(indent).append("  [").append(label).append("]\n");
         if (!vars.isEmpty()) {
-            sb.append(indent).append("    VARIABLES:\n");
-            for (var v : vars) {
-                sb.append(String.format("%s      - %s %s [Lines %d-%d]\n", indent, v.type(), v.name(), v.line(), v.line()));
-            }
+            String varList = vars.stream()
+                    .map(v -> v.type() + " " + v.name())
+                    .collect(java.util.stream.Collectors.joining(", "));
+            sb.append(indent).append("    VARIABLES: ").append(varList).append("\n");
         }
         if (!funcs.isEmpty()) {
             sb.append(indent).append("    FUNCTIONS:\n");
@@ -288,11 +290,7 @@ public class SummarizerEngine {
         }
         return candidate;
     }
-    
-    /**
-     * Pure zero-LLM structural parser for .summary files produced by SummarizerEngine.
-     * Separates file header, top-level enums, and class/struct/interface summaries from member lists.
-     */
+
     public static ParsedSummaryFile parseSummaryFile(Path summaryFile) throws IOException {
         List<String> lines = Files.readAllLines(summaryFile);
         String fileHeader = lines.isEmpty() ? "" : lines.get(0).trim();
@@ -310,8 +308,8 @@ public class SummarizerEngine {
         int i = 1;
         while (i < lines.size()) {
             String line = lines.get(i);
-            Matcher cm = CLASS_HEADER_PATTERN.matcher(line);
-            Matcher em = ENUM_HEADER_PATTERN.matcher(line);
+            Matcher cm = TOP_CLASS_HEADER_PATTERN.matcher(line);
+            Matcher em = TOP_ENUM_HEADER_PATTERN.matcher(line);
 
             if (cm.find()) {
                 String type = cm.group(1).trim();
@@ -323,6 +321,7 @@ public class SummarizerEngine {
                 String summaryText = "";
                 StringBuilder headerAndSum = new StringBuilder(line).append("\n");
                 List<String> memberEntries = new ArrayList<>();
+                List<String> nestedSymbols = new ArrayList<>();
                 String currentVisLabel = "";
                 String currentKindLabel = "";
 
@@ -337,20 +336,50 @@ public class SummarizerEngine {
 
                 while (i < lines.size()) {
                     String cur = lines.get(i);
-                    if (CLASS_HEADER_PATTERN.matcher(cur).find()) {
+                    // Stop ONLY at another unindented top-level class/struct/interface or top-level enum
+                    if (TOP_CLASS_HEADER_PATTERN.matcher(cur).find() || TOP_ENUM_HEADER_PATTERN.matcher(cur).find()) {
                         break;
                     }
-                    // Top-level enum (not indented) starts a new top-level item
-                    if (!cur.startsWith(" ") && ENUM_HEADER_PATTERN.matcher(cur).find()) {
-                        break;
-                    }
+
                     fullBlock.append(cur).append("\n");
                     String trimmed = cur.trim();
-                    if (trimmed.equals("[PUBLIC]") || trimmed.equals("[PROTECTED]") || trimmed.equals("[PRIVATE]")) {
+
+                    // Nested class/struct/record/interface inside this top-level class:
+                    // capture the entire nested block as one atomic member entry so it is never split mid-struct
+                    Matcher nestedClsMatch = ANY_CLASS_HEADER_PATTERN.matcher(cur);
+                    if (cur.startsWith(" ") && nestedClsMatch.find()) {
+                        int baseIndent = cur.indexOf('[');
+                        nestedSymbols.add(nestedClsMatch.group(2).trim());
+                        StringBuilder nestedBlock = new StringBuilder(cur).append("\n");
+                        while (i + 1 < lines.size()) {
+                            String next = lines.get(i + 1);
+                            if (TOP_CLASS_HEADER_PATTERN.matcher(next).find() || TOP_ENUM_HEADER_PATTERN.matcher(next).find()) {
+                                break;
+                            }
+                            if (!next.isBlank()) {
+                                int nextIndent = 0;
+                                while (nextIndent < next.length() && next.charAt(nextIndent) == ' ') nextIndent++;
+                                if (nextIndent <= baseIndent) {
+                                    break;
+                                }
+                            }
+                            i++;
+                            fullBlock.append(lines.get(i)).append("\n");
+                            nestedBlock.append(lines.get(i)).append("\n");
+                        }
+                        memberEntries.add(nestedBlock.toString().trim());
+                    } else if (trimmed.equals("[PUBLIC]") || trimmed.equals("[PROTECTED]") || trimmed.equals("[PRIVATE]")) {
                         currentVisLabel = trimmed;
-                    } else if (trimmed.equals("VARIABLES:") || trimmed.equals("FUNCTIONS:")) {
+                    } else if (trimmed.startsWith("VARIABLES:")) {
+                        String varEntry = currentVisLabel.isEmpty() ? trimmed : (currentVisLabel + " " + trimmed);
+                        memberEntries.add(varEntry);
+                    } else if (trimmed.equals("FUNCTIONS:")) {
                         currentKindLabel = trimmed;
                     } else if (trimmed.startsWith("[ENUM]")) {
+                        Matcher nestedEnumMatch = Pattern.compile("\\[ENUM\\]\\s+(\\S+)").matcher(trimmed);
+                        if (nestedEnumMatch.find()) {
+                            nestedSymbols.add(nestedEnumMatch.group(1).trim());
+                        }
                         StringBuilder nestedEnum = new StringBuilder(cur).append("\n");
                         while (i + 1 < lines.size() && lines.get(i + 1).trim().startsWith("- ")) {
                             i++;
@@ -372,7 +401,8 @@ public class SummarizerEngine {
                         summaryText,
                         headerAndSum.toString().trim(),
                         fullBlock.toString().trim(),
-                        memberEntries
+                        memberEntries,
+                        nestedSymbols
                 ));
             } else if (em.find()) {
                 topEnumNames.add(em.group(1).trim());
@@ -389,6 +419,75 @@ public class SummarizerEngine {
         }
 
         return new ParsedSummaryFile(fileHeader, sourceFileName, topEnumBlocks, topEnumNames, classes);
+    }
+
+    /**
+     * Packs ONLY the non-summary member elements (variables, functions, enums, nested types)
+     * of all flagged classes into chunks up to maxChars—omitting the already-evaluated SUMMARY:
+     * paragraph and batching multiple classes together instead of sending one class at a time.
+     */
+    public static List<String> chunkFlaggedClassesMembersOnly(
+            String fileHeader,
+            List<ParsedSummaryClass> flaggedClasses,
+            int maxChars) {
+
+        int limit = Math.max(1, maxChars);
+        List<String> chunks = new ArrayList<>();
+        String filePrefix = fileHeader + "\n\n";
+        StringBuilder current = new StringBuilder(filePrefix);
+
+        for (ParsedSummaryClass cls : flaggedClasses) {
+            if (cls.memberEntries().isEmpty()) {
+                continue;
+            }
+            
+            String classTag = String.format("[%s] %s [Lines %d-%d]\n",
+                    cls.type(), cls.name(), cls.startLine(), cls.endLine());
+
+            if (current.length() + classTag.length() > limit && current.length() > filePrefix.length()) {
+                chunks.add(current.toString().trim());
+                current = new StringBuilder(filePrefix);
+            }
+            current.append(classTag);
+
+            for (String entry : cls.memberEntries()) {
+                if (entry.contains("VARIABLES: ") && filePrefix.length() + classTag.length() + entry.length() + 1 > limit) {
+                    int colonIdx = entry.indexOf("VARIABLES: ") + "VARIABLES: ".length();
+                    String varHeader = entry.substring(0, colonIdx);
+                    String[] varItems = entry.substring(colonIdx).split(",\\s*");
+                    StringBuilder varLine = new StringBuilder(varHeader);
+                    for (int vIdx = 0; vIdx < varItems.length; vIdx++) {
+                        String token = (vIdx == 0 ? "" : ", ") + varItems[vIdx];
+                        if (current.length() + varLine.length() + token.length() + 1 > limit
+                                && varLine.length() > varHeader.length()) {
+                            current.append(varLine).append("\n");
+                            chunks.add(current.toString().trim());
+                            current = new StringBuilder(filePrefix).append(classTag);
+                            varLine = new StringBuilder(varHeader).append(varItems[vIdx]);
+                        } else {
+                            varLine.append(token);
+                        }
+                    }
+                    if (varLine.length() > varHeader.length()) {
+                        current.append(varLine).append("\n");
+                    }
+                    continue;
+                }
+
+                String entryLine = entry + "\n";
+                if (current.length() + entryLine.length() > limit && current.length() > filePrefix.length() + classTag.length()) {
+                    chunks.add(current.toString().trim());
+                    current = new StringBuilder(filePrefix).append(classTag);
+                }
+                current.append(entryLine);
+            }
+            current.append("\n");
+        }
+
+        if (current.length() > filePrefix.length()) {
+            chunks.add(current.toString().trim());
+        }
+        return chunks;
     }
 
     /**

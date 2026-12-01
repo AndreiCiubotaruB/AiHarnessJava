@@ -895,22 +895,24 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                 if (!part.trim().isEmpty()) targetClasses.add(part.trim().toLowerCase(Locale.ROOT));
             }
 
-            // Step 2: Check only the matching class member sections
+            // Step 2: Batch only the non-summary member sections of all matching classes into chunks
+            List<SummarizerEngine.ParsedSummaryClass> matchingClasses = new ArrayList<>();
             for (SummarizerEngine.ParsedSummaryClass cls : parsed.classes()) {
-                if (!checkAll && !targetClasses.contains(cls.name().toLowerCase(Locale.ROOT))) {
-                    continue;
+                if (checkAll || targetClasses.contains(cls.name().toLowerCase(Locale.ROOT))) {
+                    matchingClasses.add(cls);
                 }
-                List<String> memberChunks = SummarizerEngine.chunkClassMembersByBoundary(
-                        parsed.fileHeader(), cls, chunkBudget);
-                for (String mc : memberChunks) {
-                    String dResp = llamaClient.chatCompletion(
-                            detailSysPrompt,
-                            "=== SNIPPET-SPECIFIC CONTEXT ===\n" + brief + "\n\n=== CLASS SECTION ===\n" + mc);
-                    String findings = extractBlockAfter(dResp, "FINDINGS:");
-                    if (!findings.isBlank() && !findings.trim().toUpperCase(Locale.ROOT).startsWith("NONE")) {
-                        crossFileFindings.append("[").append(parsed.sourceFileName()).append("::").append(cls.name()).append("]\n")
-                                         .append(findings.trim()).append("\n");
-                    }
+            }
+
+            List<String> memberChunks = SummarizerEngine.chunkFlaggedClassesMembersOnly(
+                    parsed.fileHeader(), matchingClasses, chunkBudget);
+            for (String mc : memberChunks) {
+                String dResp = llamaClient.chatCompletion(
+                        detailSysPrompt,
+                        "=== SNIPPET-SPECIFIC CONTEXT ===\n" + brief + "\n\n=== FLAGGED MEMBER SECTIONS ===\n" + mc);
+                String findings = extractBlockAfter(dResp, "FINDINGS:");
+                if (!findings.isBlank() && !findings.trim().toUpperCase(Locale.ROOT).startsWith("NONE")) {
+                    crossFileFindings.append("[").append(parsed.sourceFileName()).append("]\n")
+                                     .append(findings.trim()).append("\n");
                 }
             }
         }

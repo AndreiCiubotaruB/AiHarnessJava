@@ -160,16 +160,13 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                     }
                 }
 
-                // Phase 2: Inspect specific elements ONLY for classes flagged in Phase 1
+                // Collect classes flagged in Phase 1
+                List<SummarizerEngine.ParsedSummaryClass> classesNeedingDetail = new ArrayList<>();
                 for (SummarizerEngine.ParsedSummaryClass cls : parsed.classes()) {
                     boolean needsSummaryOnly = containsIgnoreCase(triage.summaryOnlyClassNames(), cls.name())
                             && !containsIgnoreCase(triage.detailedClassNames(), cls.name());
                     boolean needsDetail = triage.allRelevant()
                             || containsIgnoreCase(triage.detailedClassNames(), cls.name());
-
-                    if (!needsSummaryOnly && !needsDetail) {
-                        continue;
-                    }
 
                     if (needsSummaryOnly) {
                         System.out.printf("  -> [Class Summary Only] %s [%s Lines %d-%d]%n",
@@ -179,20 +176,21 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                         if (globalItemKeys.add(extractItemKey(entry))) {
                             aggregatedRelevantItems.append(entry).append("\n");
                         }
-                        continue;
+                    } else if (needsDetail) {
+                        classesNeedingDetail.add(cls);
                     }
+                }
 
-                    System.out.printf("  -> [Phase 2: Inspecting Members] %s (%s) [Lines %d-%d]...%n",
-                            cls.name(), cls.type(), cls.startLine(), cls.endLine());
+                // Phase 2: Batch ONLY the remaining member elements of all flagged classes into chunks
+                if (!classesNeedingDetail.isEmpty()) {
+                    List<String> memberChunks = SummarizerEngine.chunkFlaggedClassesMembersOnly(
+                            parsed.fileHeader(), classesNeedingDetail, activeMaxSummaryChunkChars);
 
-                    List<String> classChunks = SummarizerEngine.chunkClassMembersByBoundary(
-                            parsed.fileHeader(), cls, activeMaxSummaryChunkChars);
-
-                    for (int c = 0; c < classChunks.size(); c++) {
-                        System.out.printf("     Scanning %s::%s (Chunk %d/%d)...%n",
-                                canonicalFile, cls.name(), c + 1, classChunks.size());
+                    for (int c = 0; c < memberChunks.size(); c++) {
+                        System.out.printf("  -> [Phase 2: Members Batch %d/%d] %s (%d flagged class(es))...%n",
+                                c + 1, memberChunks.size(), canonicalFile, classesNeedingDetail.size());
                         MemberScanResult scanRes = scanClassChunkWithRecovery(
-                                ledger, contextRelevantItems, canonicalFile, cls.name(), classChunks.get(c), 0);
+                                ledger, contextRelevantItems, canonicalFile, "FlaggedMembers", memberChunks.get(c), 0);
 
                         for (String item : scanRes.items()) {
                             if (globalItemKeys.add(extractItemKey(item))) {
@@ -206,7 +204,18 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                 enqueueReferencedFiles(discoveredReferences, index, visitedFiles, queue, missingSummaries, canonicalFile);
             }
 
-            String cleanedManifest = filterRedundantClassSpans(aggregatedRelevantItems.toString().trim());
+            String rawScannedManifest = aggregatedRelevantItems.toString().trim();
+            String combinedManifest = contextRelevantItems.isBlank()
+                    ? rawScannedManifest
+                    : reconcileRelevantItemsWithGuidance(
+                            ledger.getApprovedUnderstanding(),
+                            contextRelevantItems,
+                            rawScannedManifest,
+                            ledger.getMergedPrepareGuidance(),
+                            0
+                    );
+
+            String cleanedManifest = filterRedundantClassSpans(combinedManifest);
             String finalManifest = enrichManifestWithShortSnippets(cleanedManifest);
 
             System.out.println("\n[Prepare Complete]");
@@ -243,6 +252,95 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
     }
 
     /**
+     * Reconciles the previous relevant items list with newly discovered items according to user guidance:
+     * - Additive guidance ("also include...", "add..."): keeps all valid previous items + adds new items.
+     * - Filtering guidance ("only keep X from previous and add Y", "remove Z"): keeps the requested subset + new items.
+     * - Replacement guidance ("ignore previous, only find..."): keeps only matching new items.
+     */
+    private String reconcileRelevantItemsWithGuidance(
+            String approvedUnderstanding,
+            String previousItems,
+            String newlyScannedItems,
+            String guidance,
+            int depth) {
+
+        if (previousItems == null || previousItems.isBlank()) {
+            return newlyScannedItems == null ? "" : newlyScannedItems;
+        }
+        if (guidance == null || guidance.isBlank()) {
+            return mergeItemLinesDeduplicated(previousItems, newlyScannedItems);
+        }
+
+        String sysPrompt = """
+            Produce the final consolidated RELEVANT_ITEMS list by combining PREVIOUS RELEVANT ITEMS and NEWLY SCANNED ITEMS according to GUIDANCE FOR RELEVANT ITEMS LIST.
+            Rules:
+            - If GUIDANCE asks to ADD or ALSO INCLUDE items (without asking to remove previous ones), KEEP all items from PREVIOUS RELEVANT ITEMS and ADD the new items from NEWLY SCANNED ITEMS.
+            - If GUIDANCE asks to KEEP ONLY a subset of previous items, REMOVE/EXCLUDE specific items, or REPLACE the list, filter PREVIOUS RELEVANT ITEMS accordingly and include the matching items from NEWLY SCANNED ITEMS.
+            - Preserve the exact '- FILE: ... | TYPE: ... | NAME: ... | LINES: ... | SUMMARY_EXCERPT: ...' formatting of every retained item without altering line numbers or names.
+            - Deduplicate identical entries.
+            Output strictly in this format:
+            THOUGHT: <concise reasoning on which previous items are kept/filtered and which new items are added>
+            STAGE_ACTION: FINAL_OUTPUT
+            RELEVANT_ITEMS:
+            <final consolidated '- FILE: ...' lines, or NONE>
+            """;
+
+        String userPrompt = "=== APPROVED UNDERSTANDING ===\n" + approvedUnderstanding
+                + "\n\n=== GUIDANCE FOR RELEVANT ITEMS LIST ===\n" + guidance
+                + "\n\n=== PREVIOUS RELEVANT ITEMS ===\n" + previousItems
+                + "\n\n=== NEWLY SCANNED ITEMS ===\n" + (newlyScannedItems.isBlank() ? "(None)" : newlyScannedItems);
+
+        try {
+            String response = thinkLoop.executeLoop(sysPrompt, userPrompt, 1);
+            String block = extractBlockAfter(response, "RELEVANT_ITEMS:");
+            if (block.isBlank()) {
+                return mergeItemLinesDeduplicated(previousItems, newlyScannedItems);
+            }
+            if (block.trim().toUpperCase(Locale.ROOT).startsWith("NONE")) {
+                return "";
+            }
+            StringBuilder validLines = new StringBuilder();
+            for (String line : block.split("\\r?\\n")) {
+                String t = line.trim();
+                if (t.startsWith("- FILE:")) {
+                    validLines.append(t).append("\n");
+                }
+            }
+            return validLines.isEmpty()
+                    ? mergeItemLinesDeduplicated(previousItems, newlyScannedItems)
+                    : validLines.toString().trim();
+        } catch (LlamaClient.ContextLimitExceededException cle) {
+            if (depth >= limits.getMaxContextSplitDepth()) {
+                return mergeItemLinesDeduplicated(previousItems, newlyScannedItems);
+            }
+            List<String> prevHalves = splitTextInHalfLossless(previousItems);
+            if (prevHalves.size() < 2) {
+                return mergeItemLinesDeduplicated(previousItems, newlyScannedItems);
+            }
+            String left = reconcileRelevantItemsWithGuidance(
+                    approvedUnderstanding, prevHalves.get(0), newlyScannedItems, guidance, depth + 1);
+            String right = reconcileRelevantItemsWithGuidance(
+                    approvedUnderstanding, prevHalves.get(1), "", guidance, depth + 1);
+            return mergeItemLinesDeduplicated(left, right);
+        }
+    }
+
+    private String mergeItemLinesDeduplicated(String firstList, String secondList) {
+        Set<String> seenKeys = new HashSet<>();
+        StringBuilder merged = new StringBuilder();
+        for (String block : List.of(firstList == null ? "" : firstList, secondList == null ? "" : secondList)) {
+            for (String line : block.split("\\r?\\n")) {
+                String t = line.trim();
+                if (!t.startsWith("- FILE:")) continue;
+                if (seenKeys.add(extractItemKey(t))) {
+                    merged.append(t).append("\n");
+                }
+            }
+        }
+        return merged.toString().trim();
+    }
+
+    /**
      * Phase 1 (Thinking enabled): Evaluates class/enum summaries when a file exceeds maxSummaryChunkChars.
      */
     private TriageResult triageFileSummaries(String baseContext, SummarizerEngine.ParsedSummaryFile parsed) {
@@ -257,7 +355,11 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
             overview.append(firstLine).append("\n");
         }
         for (SummarizerEngine.ParsedSummaryClass cls : parsed.classes()) {
-            overview.append(cls.headerAndSummary()).append("\n\n");
+            overview.append(cls.headerAndSummary()).append("\n");
+            if (!cls.nestedSymbolNames().isEmpty()) {
+                overview.append("NESTED TYPES: ").append(String.join(", ", cls.nestedSymbolNames())).append("\n");
+            }
+            overview.append("\n");
         }
 
         String sysPrompt = """
@@ -323,6 +425,9 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
 
             for (SummarizerEngine.ParsedSummaryClass cls : parsed.classes()) {
                 lowerSymbolToFiles.computeIfAbsent(cls.name().toLowerCase(Locale.ROOT), k -> new LinkedHashSet<>()).add(canonical);
+                for (String nestedSym : cls.nestedSymbolNames()) {
+                    lowerSymbolToFiles.computeIfAbsent(nestedSym.toLowerCase(Locale.ROOT), k -> new LinkedHashSet<>()).add(canonical);
+                }
             }
             for (String enumName : parsed.topEnumNames()) {
                 lowerSymbolToFiles.computeIfAbsent(enumName.toLowerCase(Locale.ROOT), k -> new LinkedHashSet<>()).add(canonical);
@@ -441,10 +546,12 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
 
         String sysPrompt = """
             You are analyzing a C# class summary chunk to identify relevant variables, functions, enums, and line ranges for the APPROVED UNDERSTANDING.
-            - If GUIDANCE FOR RELEVANT ITEMS LIST is present, follow it strictly to add, keep, or exclude items from this chunk.
+            - If CURRENT RELEVANT ITEMS LIST and GUIDANCE FOR RELEVANT ITEMS LIST are present:
+              * Do NOT omit previously discovered items from this chunk just because they already appear in CURRENT RELEVANT ITEMS LIST—re-emit all items from this chunk that should remain in the final list, PLUS any newly discovered items requested by the guidance.
+              * Only omit a previously discovered item if GUIDANCE FOR RELEVANT ITEMS LIST explicitly excludes or replaces it.
+            - Variables in summary chunks appear as a single comma-separated line (e.g., VARIABLES: int _x, string _y). When a variable is relevant, emit TYPE: VARIABLE with its exact name and the enclosing class/block line range, and also select the functions that initialize, modify, or use it.
             - NEVER select .summary files; FILE must always be the source .cs file name.
             - Do NOT select TYPE: CLASS when specific FUNCTION or VARIABLE entries exist inside it, UNLESS only the high-level class summary is needed.
-            - Whenever selecting variables or UI controls, also select the functions that initialize, modify, or use them.
             - Under REFERENCED_FILES_OR_TYPES, list ONLY other project .cs files or non-System custom classes/types referenced here that MUST also be checked to complete the task (or write NONE).
             Output strictly in this format:
             THOUGHT: <concise reasoning>
@@ -452,7 +559,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
             REFERENCED_FILES_OR_TYPES: <comma-separated file names or custom type names, or NONE>
             RELEVANT_ITEMS:
             - FILE: <File.cs> | TYPE: <FUNCTION|VARIABLE|ENUM|SLICE|CLASS> | NAME: <Name> | LINES: <start>-<end> | SUMMARY_EXCERPT: <summary>
-            (Write NONE under RELEVANT_ITEMS if nothing new in this chunk is relevant)
+            (Write NONE under RELEVANT_ITEMS if nothing in this chunk belongs in the list)
             """;
 
         for (int pass = 1; pass <= maxPasses; pass++) {
@@ -542,38 +649,47 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
         String[] lines = chunkText.split("\\r?\\n");
         if (lines.length < 4) return List.of(chunkText);
 
-        StringBuilder header = new StringBuilder();
-        int bodyStart = 0;
-        while (bodyStart < lines.length) {
-            String t = lines[bodyStart].trim();
-            if (t.startsWith("=== FILE:") || t.startsWith("[CLASS]") || t.startsWith("[STRUCT]")
-                    || t.startsWith("[INTERFACE]") || t.startsWith("[RECORD]") || t.startsWith("SUMMARY:") || t.isEmpty()) {
-                header.append(lines[bodyStart]).append("\n");
-                bodyStart++;
-            } else {
-                break;
-            }
+        String fileHeader = lines[0].startsWith("=== FILE:") ? lines[0] + "\n\n" : "";
+        int bodyStart = fileHeader.isEmpty() ? 0 : 1;
+        while (bodyStart < lines.length && lines[bodyStart].isBlank()) {
+            bodyStart++;
         }
 
         int bodyCount = lines.length - bodyStart;
         if (bodyCount < 2) return List.of(chunkText);
 
         int mid = bodyStart + (bodyCount / 2);
-        // Shift split index to the start of a member or section line so we never split mid-block
-        while (mid > bodyStart + 1 && !isMemberOrSectionStart(lines[mid])) {
+        while (mid > bodyStart + 1 && !isMemberOrSectionStart(lines[mid]) && !isClassHeaderLine(lines[mid])) {
             mid--;
         }
         if (mid <= bodyStart) {
             mid = bodyStart + (bodyCount / 2);
         }
 
-        StringBuilder first = new StringBuilder(header);
+        // Find the active [CLASS]/[STRUCT] header at mid so the second half retains class context
+        String activeClassHeader = "";
+        if (!isClassHeaderLine(lines[mid])) {
+            for (int k = mid - 1; k >= bodyStart; k--) {
+                if (isClassHeaderLine(lines[k])) {
+                    activeClassHeader = lines[k] + "\n";
+                    break;
+                }
+            }
+        }
+
+        StringBuilder first = new StringBuilder(fileHeader);
         for (int i = bodyStart; i < mid; i++) first.append(lines[i]).append("\n");
 
-        StringBuilder second = new StringBuilder(header);
+        StringBuilder second = new StringBuilder(fileHeader).append(activeClassHeader);
         for (int i = mid; i < lines.length; i++) second.append(lines[i]).append("\n");
 
         return List.of(first.toString().trim(), second.toString().trim());
+    }
+
+    private boolean isClassHeaderLine(String line) {
+        String t = line.trim();
+        return t.startsWith("[CLASS]") || t.startsWith("[STRUCT]")
+                || t.startsWith("[INTERFACE]") || t.startsWith("[RECORD]");
     }
 
     private boolean isMemberOrSectionStart(String line) {

@@ -123,7 +123,8 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
     }
 
     public String chatCompletion(String systemPrompt, String userPrompt) {
-        return chatCompletionInternal(systemPrompt, userPrompt, this.maxTokens, 0.1, true);
+        String raw = chatCompletionInternal(systemPrompt, userPrompt, this.maxTokens, 0.1, true);
+        return stripThinkBlocks(raw);
     }
 
     public String chatCompletionNoThink(String systemPrompt, String userPrompt) {
@@ -278,11 +279,7 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
                     "LLM answer stopped because context/token limit was reached (finish_reason=length).");
         }
 
-        String finalContent = contentBuilder.toString();
-        if (reasoningBuilder.length() > 0 && !finalContent.contains("<think>")) {
-            return "<think>\n" + reasoningBuilder + "\n</think>\n" + finalContent;
-        }
-        return finalContent;
+        return contentBuilder.toString();
     }
 
     /**
@@ -402,7 +399,12 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
 
     private String stripThinkBlocks(String raw) {
         if (raw == null) return "";
-        return raw.replaceAll("(?s)<think>.*?</think>", "").trim();
+        String cleaned = raw.replaceAll("(?s)<think>.*?</think>", "");
+        int closingThinkIdx = cleaned.lastIndexOf("</think>");
+        if (closingThinkIdx != -1) {
+            cleaned = cleaned.substring(closingThinkIdx + "</think>".length());
+        }
+        return cleaned.trim();
     }
 
     private String cleanSummaryOutput(String rawSummary, String signature) {

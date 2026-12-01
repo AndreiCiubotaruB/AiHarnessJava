@@ -139,6 +139,10 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
         String response = llamaClient.chatCompletion(sysPrompt, userPayload.toString());
         String ambiguities = extractField(response, "AMBIGUITIES:");
         String understanding = extractBlockAfter(response, "UNDERSTANDING:");
+        int trailingAmbIdx = understanding.indexOf("\nAMBIGUITIES:");
+        if (trailingAmbIdx != -1) {
+            understanding = understanding.substring(0, trailingAmbIdx).trim();
+        }
         return new UnderstandingOutput(ambiguities, understanding);
     }
 

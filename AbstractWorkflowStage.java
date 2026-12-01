@@ -173,19 +173,34 @@ public abstract class AbstractWorkflowStage<I, O> {
 
     protected String extractField(String text, String prefix) {
         if (text == null) return "";
+        String result = "";
         for (String line : text.split("\\r?\\n")) {
-            if (line.trim().startsWith(prefix)) {
-                return line.trim().substring(prefix.length()).trim();
+            String trimmed = line.trim();
+            if (trimmed.startsWith(prefix)) {
+                result = trimmed.substring(prefix.length()).trim();
             }
         }
-        return "";
+        return result;
     }
 
     protected String extractBlockAfter(String text, String header) {
         if (text == null) return "";
-        int idx = text.indexOf(header);
-        if (idx == -1) return "";
-        return text.substring(idx + header.length()).trim();
+        // Prefer the last occurrence of header at the start of a line
+        int bestIdx = -1;
+        int searchFrom = 0;
+        while (searchFrom < text.length()) {
+            int idx = text.indexOf(header, searchFrom);
+            if (idx == -1) break;
+            if (idx == 0 || text.charAt(idx - 1) == '\n' || text.charAt(idx - 1) == '\r') {
+                bestIdx = idx;
+            }
+            searchFrom = idx + header.length();
+        }
+        if (bestIdx == -1) {
+            bestIdx = text.lastIndexOf(header);
+        }
+        if (bestIdx == -1) return "";
+        return text.substring(bestIdx + header.length()).trim();
     }
 
     protected String extractBetween(String text, String startMarker, String endMarker) {
