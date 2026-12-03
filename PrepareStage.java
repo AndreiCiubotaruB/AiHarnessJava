@@ -60,7 +60,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
         return "Prepare Stage";
     }
 
-   @Override
+    @Override
     protected String runStageLogic(Input input) throws IOException {
         PromptLedger ledger = input.ledger();
         Path summaryDir = workspaceDir.resolve("SummarizedCS");
@@ -74,7 +74,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
         while (true) {
             System.out.println("\n--- STAGE 2: PREPARE ---");
 
-            String combinedPromptText = ledger.getApprovedUnderstanding()
+            String combinedPromptText = ledger.getPrepareUnderstandingSlice()
                     + (ledger.getMergedPrepareGuidance().isBlank() ? "" : "\n" + ledger.getMergedPrepareGuidance());
 
             Set<String> missingSummaries = new LinkedHashSet<>();
@@ -102,6 +102,9 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                     continue;
                 }
 
+                boolean isSeedFile = seedFiles.stream().anyMatch(s -> s.equalsIgnoreCase(canonicalFile));
+                int itemsBeforeFile = globalItemKeys.size();
+
                 Path sumPath = index.lowerFileToSummary().get(lowerKey);
                 SummarizerEngine.ParsedSummaryFile parsed = index.lowerFileToParsed().get(lowerKey);
                 if (sumPath == null || parsed == null) {
@@ -112,8 +115,6 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                 String fullSummaryText = Files.readString(sumPath).trim();
                 Set<String> discoveredReferences = new LinkedHashSet<>();
 
-                // Fast-path: if the entire .summary file fits within maxSummaryChunkChars,
-                // skip Phase 1 class triage and scan the whole summary in a single move.
                 if (fullSummaryText.length() <= activeMaxSummaryChunkChars) {
                     System.out.printf("%n[Prepare] Full summary for %s fits in budget (%d <= %d chars). Skipping triage and scanning in one pass...%n",
                             canonicalFile, fullSummaryText.length(), activeMaxSummaryChunkChars);
@@ -127,7 +128,9 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                         }
                     }
                     discoveredReferences.addAll(wholeRes.referencedNames());
-                    enqueueReferencedFiles(discoveredReferences, index, visitedFiles, queue, missingSummaries, canonicalFile);
+                    if (isSeedFile || globalItemKeys.size() > itemsBeforeFile) {
+                        enqueueReferencedFiles(discoveredReferences, index, visitedFiles, queue, missingSummaries, canonicalFile);
+                    }
                     continue;
                 }
 
@@ -135,7 +138,8 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                         canonicalFile, fullSummaryText.length(), activeMaxSummaryChunkChars);
                 String baseContext = ledger.buildPrepareContext(contextRelevantItems, ledger.getMergedPrepareGuidance());
 
-                TriageResult triage = triageFileSummaries(baseContext, parsed);
+                TriageResult triage = triageFileSummariesWithRecovery(
+                        baseContext, parsed.fileHeader(), parsed.topEnumBlocks(), parsed.classes(), 0);
                 if (!triage.allRelevant()
                         && triage.detailedClassNames().isEmpty()
                         && triage.summaryOnlyClassNames().isEmpty()
@@ -160,7 +164,6 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                     }
                 }
 
-                // Collect classes flagged in Phase 1
                 List<SummarizerEngine.ParsedSummaryClass> classesNeedingDetail = new ArrayList<>();
                 for (SummarizerEngine.ParsedSummaryClass cls : parsed.classes()) {
                     boolean needsSummaryOnly = containsIgnoreCase(triage.summaryOnlyClassNames(), cls.name())
@@ -181,7 +184,6 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                     }
                 }
 
-                // Phase 2: Batch ONLY the remaining member elements of all flagged classes into chunks
                 if (!classesNeedingDetail.isEmpty()) {
                     List<String> memberChunks = SummarizerEngine.chunkFlaggedClassesMembersOnly(
                             parsed.fileHeader(), classesNeedingDetail, activeMaxSummaryChunkChars);
@@ -201,14 +203,16 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                     }
                 }
 
-                enqueueReferencedFiles(discoveredReferences, index, visitedFiles, queue, missingSummaries, canonicalFile);
+                if (isSeedFile || globalItemKeys.size() > itemsBeforeFile) {
+                    enqueueReferencedFiles(discoveredReferences, index, visitedFiles, queue, missingSummaries, canonicalFile);
+                }
             }
 
             String rawScannedManifest = aggregatedRelevantItems.toString().trim();
             String combinedManifest = contextRelevantItems.isBlank()
                     ? rawScannedManifest
                     : reconcileRelevantItemsWithGuidance(
-                            ledger.getApprovedUnderstanding(),
+                            ledger.getPrepareUnderstandingSlice(),
                             contextRelevantItems,
                             rawScannedManifest,
                             ledger.getMergedPrepareGuidance(),
@@ -218,7 +222,8 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
             String cleanedManifest = filterRedundantClassSpans(combinedManifest);
             String finalManifest = enrichManifestWithShortSnippets(cleanedManifest);
 
-            System.out.println("\n[Prepare Complete]");
+            InteractionController.printDelimiter();
+            System.out.println("[Prepare Complete]");
             System.out.println("Relevant Items Found:\n" + (finalManifest.isEmpty() ? "(None)" : finalManifest));
 
             if (!missingSummaries.isEmpty()) {
@@ -251,24 +256,21 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
         }
     }
 
-    /**
-     * Reconciles the previous relevant items list with newly discovered items according to user guidance:
-     * - Additive guidance ("also include...", "add..."): keeps all valid previous items + adds new items.
-     * - Filtering guidance ("only keep X from previous and add Y", "remove Z"): keeps the requested subset + new items.
-     * - Replacement guidance ("ignore previous, only find..."): keeps only matching new items.
-     */
     private String reconcileRelevantItemsWithGuidance(
-            String approvedUnderstanding,
+            String prepareUnderstanding,
             String previousItems,
             String newlyScannedItems,
             String guidance,
             int depth) {
 
-        if (previousItems == null || previousItems.isBlank()) {
-            return newlyScannedItems == null ? "" : newlyScannedItems;
+        String prev = previousItems == null ? "" : previousItems.trim();
+        String scanned = newlyScannedItems == null ? "" : newlyScannedItems.trim();
+
+        if (prev.isBlank()) {
+            return scanned;
         }
         if (guidance == null || guidance.isBlank()) {
-            return mergeItemLinesDeduplicated(previousItems, newlyScannedItems);
+            return mergeItemLinesDeduplicated(prev, scanned);
         }
 
         String sysPrompt = """
@@ -285,16 +287,16 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
             <final consolidated '- FILE: ...' lines, or NONE>
             """;
 
-        String userPrompt = "=== APPROVED UNDERSTANDING ===\n" + approvedUnderstanding
+        String userPrompt = "=== APPROVED UNDERSTANDING ===\n" + prepareUnderstanding
                 + "\n\n=== GUIDANCE FOR RELEVANT ITEMS LIST ===\n" + guidance
-                + "\n\n=== PREVIOUS RELEVANT ITEMS ===\n" + previousItems
-                + "\n\n=== NEWLY SCANNED ITEMS ===\n" + (newlyScannedItems.isBlank() ? "(None)" : newlyScannedItems);
+                + "\n\n=== PREVIOUS RELEVANT ITEMS ===\n" + prev
+                + "\n\n=== NEWLY SCANNED ITEMS ===\n" + (scanned.isBlank() ? "(None)" : scanned);
 
         try {
             String response = thinkLoop.executeLoop(sysPrompt, userPrompt, 1);
             String block = extractBlockAfter(response, "RELEVANT_ITEMS:");
             if (block.isBlank()) {
-                return mergeItemLinesDeduplicated(previousItems, newlyScannedItems);
+                return mergeItemLinesDeduplicated(prev, scanned);
             }
             if (block.trim().toUpperCase(Locale.ROOT).startsWith("NONE")) {
                 return "";
@@ -307,21 +309,30 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                 }
             }
             return validLines.isEmpty()
-                    ? mergeItemLinesDeduplicated(previousItems, newlyScannedItems)
+                    ? mergeItemLinesDeduplicated(prev, scanned)
                     : validLines.toString().trim();
         } catch (LlamaClient.ContextLimitExceededException cle) {
             if (depth >= limits.getMaxContextSplitDepth()) {
-                return mergeItemLinesDeduplicated(previousItems, newlyScannedItems);
+                throw cle;
             }
-            List<String> prevHalves = splitTextInHalfLossless(previousItems);
-            if (prevHalves.size() < 2) {
-                return mergeItemLinesDeduplicated(previousItems, newlyScannedItems);
+            if (prev.length() >= scanned.length() && prev.contains("\n")) {
+                List<String> prevHalves = splitTextInHalfLossless(prev);
+                if (prevHalves.size() == 2) {
+                    System.out.printf("  [Stage 2 Split Recovery] Splitting previous items during reconciliation (depth %d)...%n", depth + 1);
+                    String left = reconcileRelevantItemsWithGuidance(prepareUnderstanding, prevHalves.get(0), scanned, guidance, depth + 1);
+                    String right = reconcileRelevantItemsWithGuidance(prepareUnderstanding, prevHalves.get(1), "", guidance, depth + 1);
+                    return mergeItemLinesDeduplicated(left, right);
+                }
             }
-            String left = reconcileRelevantItemsWithGuidance(
-                    approvedUnderstanding, prevHalves.get(0), newlyScannedItems, guidance, depth + 1);
-            String right = reconcileRelevantItemsWithGuidance(
-                    approvedUnderstanding, prevHalves.get(1), "", guidance, depth + 1);
-            return mergeItemLinesDeduplicated(left, right);
+            if (scanned.contains("\n")) {
+                List<String> scanHalves = splitTextInHalfLossless(scanned);
+                if (scanHalves.size() == 2) {
+                    System.out.printf("  [Stage 2 Split Recovery] Splitting newly scanned items during reconciliation (depth %d)...%n", depth + 1);
+                    String afterLeft = reconcileRelevantItemsWithGuidance(prepareUnderstanding, prev, scanHalves.get(0), guidance, depth + 1);
+                    return reconcileRelevantItemsWithGuidance(prepareUnderstanding, afterLeft, scanHalves.get(1), guidance, depth + 1);
+                }
+            }
+            throw cle;
         }
     }
 
@@ -340,21 +351,23 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
         return merged.toString().trim();
     }
 
-    /**
-     * Phase 1 (Thinking enabled): Evaluates class/enum summaries when a file exceeds maxSummaryChunkChars.
-     */
-    private TriageResult triageFileSummaries(String baseContext, SummarizerEngine.ParsedSummaryFile parsed) {
-        if (parsed.classes().isEmpty() && parsed.topEnumBlocks().isEmpty()) {
+    private TriageResult triageFileSummariesWithRecovery(
+            String baseContext,
+            String fileHeader,
+            List<String> topEnumBlocks,
+            List<SummarizerEngine.ParsedSummaryClass> classes,
+            int depth) {
+        if (classes.isEmpty() && topEnumBlocks.isEmpty()) {
             return new TriageResult(false, Set.of(), Set.of(), Set.of());
         }
 
         StringBuilder overview = new StringBuilder();
-        overview.append(parsed.fileHeader()).append("\n\n");
-        for (String eb : parsed.topEnumBlocks()) {
+        overview.append(fileHeader).append("\n\n");
+        for (String eb : topEnumBlocks) {
             String firstLine = eb.split("\\r?\\n", 2)[0];
             overview.append(firstLine).append("\n");
         }
-        for (SummarizerEngine.ParsedSummaryClass cls : parsed.classes()) {
+        for (SummarizerEngine.ParsedSummaryClass cls : classes) {
             overview.append(cls.headerAndSummary()).append("\n");
             if (!cls.nestedSymbolNames().isEmpty()) {
                 overview.append("NESTED TYPES: ").append(String.join(", ", cls.nestedSymbolNames())).append("\n");
@@ -374,7 +387,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
 
         String userPrompt = baseContext + "\n\n=== FILE CLASS/ENUM SUMMARY OVERVIEW ===\n" + overview.toString().trim();
         try {
-            String response = llamaClient.chatCompletion(sysPrompt, userPrompt);
+            String response = llamaClient.chatCompletionNoThink(sysPrompt, userPrompt, Math.min(1024, limits.getMaxTokens()));
             String inspectField = extractField(response, "INSPECT_MEMBERS:");
             String summaryOnlyField = extractField(response, "SUMMARY_ONLY:");
             String enumField = extractField(response, "RELEVANT_ENUMS:");
@@ -389,8 +402,64 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
             }
             return new TriageResult(allRel, detailed, summaryOnly, enums);
         } catch (LlamaClient.ContextLimitExceededException cle) {
-            return new TriageResult(true, Set.of(), Set.of(), Set.of());
+            if (depth >= limits.getMaxContextSplitDepth()) {
+                throw cle;
+            }
+            if (classes.size() >= 2) {
+                int mid = classes.size() / 2;
+                System.out.printf("  [Stage 2 Split Recovery] Splitting class overview triage into 2 halves (depth %d)...%n", depth + 1);
+                TriageResult left = triageFileSummariesWithRecovery(
+                        baseContext, fileHeader, topEnumBlocks, classes.subList(0, mid), depth + 1);
+                TriageResult right = triageFileSummariesWithRecovery(
+                        baseContext, fileHeader, List.of(), classes.subList(mid, classes.size()), depth + 1);
+                return unionTriageResults(left, right, classes.subList(0, mid), classes.subList(mid, classes.size()));
+            }
+            if (topEnumBlocks.size() >= 2) {
+                int mid = topEnumBlocks.size() / 2;
+                System.out.printf("  [Stage 2 Split Recovery] Splitting enum overview triage into 2 halves (depth %d)...%n", depth + 1);
+                TriageResult left = triageFileSummariesWithRecovery(
+                        baseContext, fileHeader, topEnumBlocks.subList(0, mid), classes, depth + 1);
+                TriageResult right = triageFileSummariesWithRecovery(
+                        baseContext, fileHeader, topEnumBlocks.subList(mid, topEnumBlocks.size()), List.of(), depth + 1);
+                return unionTriageResults(left, right, classes, List.of());
+            }
+            Set<String> forcedClasses = new LinkedHashSet<>();
+            for (SummarizerEngine.ParsedSummaryClass cls : classes) {
+                forcedClasses.add(cls.name());
+            }
+            Set<String> forcedEnums = new LinkedHashSet<>();
+            for (String eb : topEnumBlocks) {
+                Matcher em = Pattern.compile("\\[ENUM\\]\\s+(\\S+)").matcher(eb);
+                if (em.find()) forcedEnums.add(em.group(1).trim());
+            }
+            return new TriageResult(false, forcedClasses, Set.of(), forcedEnums);
         }
+    }
+
+    private TriageResult unionTriageResults(
+            TriageResult left,
+            TriageResult right,
+            List<SummarizerEngine.ParsedSummaryClass> leftClasses,
+            List<SummarizerEngine.ParsedSummaryClass> rightClasses) {
+        Set<String> detailed = new LinkedHashSet<>();
+        Set<String> summaryOnly = new LinkedHashSet<>();
+        Set<String> enums = new LinkedHashSet<>();
+
+        if (left.allRelevant()) {
+            for (SummarizerEngine.ParsedSummaryClass c : leftClasses) detailed.add(c.name());
+        } else {
+            detailed.addAll(left.detailedClassNames());
+            summaryOnly.addAll(left.summaryOnlyClassNames());
+        }
+        if (right.allRelevant()) {
+            for (SummarizerEngine.ParsedSummaryClass c : rightClasses) detailed.add(c.name());
+        } else {
+            detailed.addAll(right.detailedClassNames());
+            summaryOnly.addAll(right.summaryOnlyClassNames());
+        }
+        enums.addAll(left.relevantEnumNames());
+        enums.addAll(right.relevantEnumNames());
+        return new TriageResult(left.allRelevant() && right.allRelevant(), detailed, summaryOnly, enums);
     }
 
     @Override
@@ -437,10 +506,6 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
         return new WorkspaceSummaryIndex(lowerFileToSummary, lowerFileToCanonicalName, lowerSymbolToFiles, lowerFileToParsed);
     }
 
-    /**
-     * Zero-LLM extraction of files explicitly mentioned in the understanding or guidance.
-     * Any mentioned .cs file without a .summary file is recorded in missingSummaries.
-     */
     private Set<String> detectMentionedFilesNoLlm(
             String text,
             WorkspaceSummaryIndex index,
@@ -449,7 +514,6 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
         Set<String> matchedFiles = new LinkedHashSet<>();
         if (text == null || text.isBlank()) return matchedFiles;
 
-        // 1. Explicit *.cs mentions
         StringBuilder textWithoutExplicitCs = new StringBuilder();
         Matcher m = EXPLICIT_CS_PATTERN.matcher(text);
         int lastEnd = 0;
@@ -467,7 +531,6 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
         }
         textWithoutExplicitCs.append(text.substring(lastEnd));
 
-        // 2. Bare class/enum/file-stem mentions in remaining text (word-boundary match)
         String remaining = textWithoutExplicitCs.toString();
         for (var entry : index.lowerSymbolToCanonicalFiles().entrySet()) {
             String sym = entry.getKey();
@@ -542,15 +605,15 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
         Set<String> chunkItems = new LinkedHashSet<>();
         Set<String> chunkItemKeys = new HashSet<>();
         Set<String> referencedNames = new LinkedHashSet<>();
-        int maxPasses = limits.getMaxThinkSteps();
 
         String sysPrompt = """
-            You are analyzing a C# class summary chunk to identify relevant variables, functions, enums, and line ranges for the APPROVED UNDERSTANDING.
+            You are analyzing a C# class summary chunk to identify ALL relevant variables, functions, enums, and line ranges for the APPROVED UNDERSTANDING in a single exhaustive pass.
+            - Scan every VARIABLES, FUNCTIONS, and [ENUM] line in CURRENT CLASS SUMMARY CHUNK once and emit ALL matching items together.
             - If CURRENT RELEVANT ITEMS LIST and GUIDANCE FOR RELEVANT ITEMS LIST are present:
               * Do NOT omit previously discovered items from this chunk just because they already appear in CURRENT RELEVANT ITEMS LIST—re-emit all items from this chunk that should remain in the final list, PLUS any newly discovered items requested by the guidance.
               * Only omit a previously discovered item if GUIDANCE FOR RELEVANT ITEMS LIST explicitly excludes or replaces it.
-            - Variables in summary chunks appear as a single comma-separated line (e.g., VARIABLES: int _x, string _y). When a variable is relevant, emit TYPE: VARIABLE with its exact name and the enclosing class/block line range, and also select the functions that initialize, modify, or use it.
-            - NEVER select .summary files; FILE must always be the source .cs file name.
+            - Variables in summary chunks appear as a single comma-separated line with exact line numbers (e.g., VARIABLES: int _x [Line 14], string _y [Line 18]). When a variable is relevant, emit TYPE: VARIABLE with its exact name and its exact single line number (e.g., LINES: 14-14, NOT the enclosing class line range), and also select the functions that initialize, modify, or use it.
+            - NEVER select .summary files; FILE must always be the exact full source .cs filename from the `=== FILE: ... ===` header (including multi-dot names like `Form1.Designer.cs` vs `Form1.cs` — never shorten to `Form1` or `Form1.cs`).
             - Do NOT select TYPE: CLASS when specific FUNCTION or VARIABLE entries exist inside it, UNLESS only the high-level class summary is needed.
             - Under REFERENCED_FILES_OR_TYPES, list ONLY other project .cs files or non-System custom classes/types referenced here that MUST also be checked to complete the task (or write NONE).
             Output strictly in this format:
@@ -562,39 +625,24 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
             (Write NONE under RELEVANT_ITEMS if nothing in this chunk belongs in the list)
             """;
 
-        for (int pass = 1; pass <= maxPasses; pass++) {
-            String passPrompt = baseContext + "\n\n=== CURRENT CLASS SUMMARY CHUNK ===\n" + chunkText;
-            if (!chunkItems.isEmpty()) {
-                passPrompt += "\n\n=== ALREADY SELECTED IN THIS CHUNK (DO NOT REPEAT) ===\n"
-                        + String.join("\n", chunkItems)
-                        + "\n\nCheck if any other functions, variables, or enums in this chunk are needed. Output ONLY newly discovered items under RELEVANT_ITEMS, or write NONE.";
-            }
+        String passPrompt = baseContext + "\n\n=== CURRENT CLASS SUMMARY CHUNK ===\n" + chunkText;
+        String response = thinkLoop.executeLoop(sysPrompt, passPrompt, 1);
 
-            String response = thinkLoop.executeLoop(sysPrompt, passPrompt, 1);
+        String refField = extractField(response, "REFERENCED_FILES_OR_TYPES:");
+        referencedNames.addAll(parseCsvNames(refField));
 
-            String refField = extractField(response, "REFERENCED_FILES_OR_TYPES:");
-            referencedNames.addAll(parseCsvNames(refField));
-
-            String itemsBlock = extractBlockAfter(response, "RELEVANT_ITEMS:");
-            if (itemsBlock.isBlank() || itemsBlock.trim().toUpperCase(Locale.ROOT).startsWith("NONE")) {
-                break;
-            }
-
-            int newlyAdded = 0;
+        String itemsBlock = extractBlockAfter(response, "RELEVANT_ITEMS:");
+        if (!itemsBlock.isBlank() && !itemsBlock.trim().toUpperCase(Locale.ROOT).startsWith("NONE")) {
             for (String line : itemsBlock.split("\\r?\\n")) {
                 String trimmed = line.trim();
                 if (!trimmed.startsWith("- FILE:")) continue;
                 String key = extractItemKey(trimmed);
                 if (chunkItemKeys.add(key)) {
                     chunkItems.add(trimmed);
-                    newlyAdded++;
                 }
             }
-
-            if (newlyAdded == 0) {
-                break;
-            }
         }
+
         return new MemberScanResult(chunkItems, referencedNames);
     }
 
@@ -623,6 +671,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                     missingSummaries.add(cleaned + " (referenced from " + sourceFile + ")");
                 }
             } else {
+                boolean matched = false;
                 String asCs = lower + ".cs";
                 if (index.lowerFileToCanonicalName().containsKey(asCs)) {
                     String canonical = index.lowerFileToCanonicalName().get(asCs);
@@ -630,7 +679,9 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                         System.out.printf("  -> [Reference Follow] %s references %s; queuing %s.%n", sourceFile, cleaned, canonical);
                         queue.add(canonical);
                     }
-                } else if (index.lowerSymbolToCanonicalFiles().containsKey(lower)) {
+                    matched = true;
+                }
+                if (index.lowerSymbolToCanonicalFiles().containsKey(lower)) {
                     for (String canonical : index.lowerSymbolToCanonicalFiles().get(lower)) {
                         String cLower = canonical.toLowerCase(Locale.ROOT);
                         if (!visitedFiles.contains(cLower) && !queue.contains(canonical)) {
@@ -638,7 +689,9 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                             queue.add(canonical);
                         }
                     }
-                } else {
+                    matched = true;
+                }
+                if (!matched) {
                     missingSummaries.add(cleaned + " (referenced from " + sourceFile + ")");
                 }
             }
@@ -666,7 +719,6 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
             mid = bodyStart + (bodyCount / 2);
         }
 
-        // Find the active [CLASS]/[STRUCT] header at mid so the second half retains class context
         String activeClassHeader = "";
         if (!isClassHeaderLine(lines[mid])) {
             for (int k = mid - 1; k >= bodyStart; k--) {
@@ -720,10 +772,12 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
         return false;
     }
 
-    /**
-     * Merges Prepare guidance without thinking mode (mechanical union/deduplication).
-     */
     private String mergePrepareGuidanceWithRecovery(String existingGuidance, String newGuidance, int depth) {
+        String existing = existingGuidance == null ? "" : existingGuidance.trim();
+        String incoming = newGuidance == null ? "" : newGuidance.trim();
+        if (existing.isEmpty()) return incoming;
+        if (incoming.isEmpty()) return existing;
+
         String sysPrompt = """
             Merge the EXISTING GUIDANCE and NEW GUIDANCE into one compact guidance block for finding relevant code items.
             Rules:
@@ -734,23 +788,32 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
             <merged guidance text>
             """;
 
-        String userPrompt = "=== EXISTING GUIDANCE ===\n" + existingGuidance
-                + "\n\n=== NEW GUIDANCE ===\n" + newGuidance;
+        String userPrompt = "=== EXISTING GUIDANCE ===\n" + existing
+                + "\n\n=== NEW GUIDANCE ===\n" + incoming;
 
         try {
             String response = llamaClient.chatCompletionNoThink(sysPrompt, userPrompt);
             String merged = extractBlockAfter(response, "MERGED_GUIDANCE:");
-            return merged.isBlank() ? (existingGuidance + "\n" + newGuidance) : merged;
+            return merged.isBlank() ? (existing + "\n" + incoming) : merged;
         } catch (LlamaClient.ContextLimitExceededException cle) {
             if (depth >= limits.getMaxContextSplitDepth()) {
-                return existingGuidance + "\n" + newGuidance;
+                return existing + "\n" + incoming;
             }
-            List<String> halves = splitTextInHalfLossless(newGuidance);
-            if (halves.size() < 2) {
-                return existingGuidance + "\n" + newGuidance;
+            if (incoming.length() >= existing.length()) {
+                List<String> halves = splitTextInHalfLossless(incoming);
+                if (halves.size() == 2) {
+                    String intermediate = mergePrepareGuidanceWithRecovery(existing, halves.get(0), depth + 1);
+                    return mergePrepareGuidanceWithRecovery(intermediate, halves.get(1), depth + 1);
+                }
+            } else {
+                List<String> halves = splitTextInHalfLossless(existing);
+                if (halves.size() == 2) {
+                    String left = mergePrepareGuidanceWithRecovery(halves.get(0), incoming, depth + 1);
+                    String right = mergePrepareGuidanceWithRecovery(halves.get(1), incoming, depth + 1);
+                    return (left.trim() + "\n" + right.trim()).trim();
+                }
             }
-            String intermediate = mergePrepareGuidanceWithRecovery(existingGuidance, halves.get(0), depth + 1);
-            return mergePrepareGuidanceWithRecovery(intermediate, halves.get(1), depth + 1);
+            return existing + "\n" + incoming;
         }
     }
 

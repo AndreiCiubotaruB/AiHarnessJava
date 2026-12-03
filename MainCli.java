@@ -197,9 +197,10 @@ public class MainCli {
               java MainCli                                (Interactive Menu)
 
             Environment Variables:
-              LLAMA_SERVER_URL  (default: http://127.0.0.1:8080)
-              LLAMA_MODEL_NAME  (default: local-model)
-              LLAMA_MAX_TOKENS  (default: 15000)
+              LLAMA_SERVER_URL    (default: http://127.0.0.1:8080)
+              LLAMA_MODEL_NAME    (default: local-model)
+              LLAMA_MAX_TOKENS    (default: 24000)
+              LLAMA_CONTEXT_SIZE  (optional: total server context budget in tokens)
             """);
     }
 }

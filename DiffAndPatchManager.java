@@ -11,6 +11,9 @@ public class DiffAndPatchManager {
     private static final String DIFF_DIR = "Diffs";
     private static final int MAX_MYERS_EDIT_DISTANCE = 2500;
     private static final Pattern HUNK_HEADER = Pattern.compile("^@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@$");
+    private static final Set<String> IGNORED_WALK_DIRS = Set.of(
+            "HarnessState", "SummarizedCS", ".git", "bin", "obj", ".vs", "node_modules"
+    );
 
     public enum ActionType {
         MODIFY,
@@ -26,7 +29,7 @@ public class DiffAndPatchManager {
         public final String targetName;
         public int startLine;
         public int endLine;
-        public final String conceptualChange;
+        public String conceptualChange;
 
         public PlanStep(int stepNumber, ActionType actionType, String file, String targetName,
                         int startLine, int endLine, String conceptualChange) {
@@ -107,29 +110,85 @@ public class DiffAndPatchManager {
     }
 
     public void rollback(Set<Path> csFiles) throws IOException {
+        Set<Path> touchedDiffDirs = new LinkedHashSet<>();
         for (Path csFile : csFiles) {
             Path normalized = csFile.toAbsolutePath().normalize();
             Path diffPath = getDiffPath(normalized);
             if (Files.exists(diffPath)) {
                 reverseApplyDiffFile(normalized, diffPath);
                 Files.deleteIfExists(diffPath);
+                if (diffPath.getParent() != null) {
+                    touchedDiffDirs.add(diffPath.getParent());
+                }
             }
             originalSnapshots.remove(normalized);
         }
+        deleteEmptyDiffDirs(touchedDiffDirs);
         System.out.println("Rollback complete: Reversed git diffs to restore exact pre-Execute state.");
+    }
+
+    public void cleanupDiffs(Set<Path> csFiles) throws IOException {
+        Set<Path> touchedDiffDirs = new LinkedHashSet<>();
+        for (Path csFile : csFiles) {
+            Path normalized = csFile.toAbsolutePath().normalize();
+            Path diffPath = getDiffPath(normalized);
+            if (Files.deleteIfExists(diffPath) && diffPath.getParent() != null) {
+                touchedDiffDirs.add(diffPath.getParent());
+            }
+            originalSnapshots.remove(normalized);
+        }
+        deleteEmptyDiffDirs(touchedDiffDirs);
+    }
+
+    private void deleteEmptyDiffDirs(Set<Path> diffDirs) {
+        for (Path dir : diffDirs) {
+            if (dir == null || !Files.isDirectory(dir)) continue;
+            try (Stream<Path> entries = Files.list(dir)) {
+                if (entries.findAny().isEmpty()) {
+                    Files.deleteIfExists(dir);
+                }
+            } catch (IOException ignored) {
+            }
+        }
     }
 
     public Set<Path> findOrphanedDiffFiles(Path workspaceDir) throws IOException {
         Set<Path> targets = new LinkedHashSet<>();
-        Path diffDir = workspaceDir.resolve(DIFF_DIR);
-        if (!Files.exists(diffDir)) {
+        Path root = workspaceDir.toAbsolutePath().normalize();
+        if (!Files.exists(root)) {
             return targets;
         }
-        try (Stream<Path> stream = Files.list(diffDir)) {
-            for (Path diffFile : stream.filter(Files::isRegularFile).filter(p -> p.toString().endsWith(".diff")).sorted().toList()) {
-                String name = diffFile.getFileName().toString();
-                String targetFileName = name.substring(0, name.length() - ".diff".length());
-                targets.add(workspaceDir.resolve(targetFileName).toAbsolutePath().normalize());
+        List<Path> diffDirs = new ArrayList<>();
+        Files.walkFileTree(root, new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult preVisitDirectory(Path dir, java.nio.file.attribute.BasicFileAttributes attrs) {
+                if (!dir.equals(root)) {
+                    String name = dir.getFileName().toString();
+                    if (IGNORED_WALK_DIRS.contains(name)) {
+                        return FileVisitResult.SKIP_SUBTREE;
+                    }
+                    if (DIFF_DIR.equals(name)) {
+                        diffDirs.add(dir);
+                        return FileVisitResult.SKIP_SUBTREE;
+                    }
+                }
+                return FileVisitResult.CONTINUE;
+            }
+        });
+
+        diffDirs.sort(Comparator.naturalOrder());
+        for (Path diffDir : diffDirs) {
+            Path parentDir = diffDir.getParent();
+            if (parentDir == null) continue;
+            try (Stream<Path> stream = Files.list(diffDir)) {
+                for (Path diffFile : stream.filter(Files::isRegularFile)
+                        .filter(p -> p.toString().endsWith(".diff"))
+                        .sorted()
+                        .toList()) {
+                    String name = diffFile.getFileName().toString();
+                    String targetFileName = name.substring(0, name.length() - ".diff".length());
+                    targets.add(parentDir.resolve(targetFileName).toAbsolutePath().normalize());
+                }
             }
         }
         return targets;
@@ -223,7 +282,9 @@ public class DiffAndPatchManager {
         writeFormattedLines(csFile, currentLines, format);
     }
 
-    public String applyStepAndGenerateDiff(Path csFile, PlanStep currentStep, List<String> newLines, List<PlanStep> remainingSteps) throws IOException {
+    public record StepApplyResult(String stepDiff, int anchorLine, int delta) {}
+
+   public StepApplyResult applyStepAndGenerateDiff(Path csFile, PlanStep currentStep,List<String> newLines, List<PlanStep> remainingSteps) throws IOException {
         Path normalized = csFile.toAbsolutePath().normalize();
         String lowerPath = normalized.toString().toLowerCase(Locale.ROOT);
         if (lowerPath.endsWith(".summary") || lowerPath.contains("summarizedcs")) {
@@ -288,7 +349,6 @@ public class DiffAndPatchManager {
         }
         writeFormattedLines(normalized, updatedFileLines, format);
 
-        // Write a single clean cumulative git-style diff (pre-Execute snapshot -> current file)
         OriginalSnapshot snapshot = originalSnapshots.get(normalized);
         String cumulativeDiff = !snapshot.existed()
                 ? generateNewFileDiff(normalized.getFileName().toString(), updatedFileLines)
@@ -304,8 +364,42 @@ public class DiffAndPatchManager {
         }
 
         shiftSubsequentSteps(currentStep.file, currentStep.actionType, anchorLineForShift, delta, remainingSteps);
+        return new StepApplyResult(stepDiffText.trim(), anchorLineForShift, delta);
+    }
 
-        return stepDiffText.trim();
+    private static final Pattern INLINE_LINE_REF_PATTERN = Pattern.compile(
+        "(?i)\\b(lines?)\\s+(\\d+)(?:\\s*-\\s*(\\d+))?\\b"
+    );
+    private static final Pattern MANIFEST_FILE_PATTERN = Pattern.compile("(?i)FILE:\\s*([^|]+)");
+    private static final Pattern MANIFEST_LINES_PATTERN = Pattern.compile("(?i)(LINES:\\s*)(\\d+)(?:-(\\d+))?");
+
+    private static String normalizeFileKey(String pathOrName) {
+        if (pathOrName == null) return "";
+        String cleaned = pathOrName.trim().replace('\\', '/');
+        while (cleaned.startsWith("./")) {
+            cleaned = cleaned.substring(2);
+        }
+        int slash = cleaned.lastIndexOf('/');
+        String base = (slash >= 0) ? cleaned.substring(slash + 1) : cleaned;
+        return base.toLowerCase(Locale.ROOT);
+    }
+
+    private static int shiftPoint(int line, ActionType completedAction, int anchorLine, int delta) {
+        if (completedAction == ActionType.INSERT_BEFORE || completedAction == ActionType.CREATE_FILE) {
+            return line >= anchorLine ? Math.max(1, line + delta) : line;
+        }
+        return line > anchorLine ? Math.max(1, line + delta) : line;
+    }
+
+    private static int[] shiftRange(int start, int end, ActionType completedAction, int anchorLine, int delta) {
+        int newStart = shiftPoint(start, completedAction, anchorLine, delta);
+        int newEnd;
+        if (completedAction == ActionType.MODIFY && start <= anchorLine && end >= anchorLine) {
+            newEnd = Math.max(newStart, end + delta);
+        } else {
+            newEnd = Math.max(newStart, shiftPoint(end, completedAction, anchorLine, delta));
+        }
+        return new int[]{newStart, newEnd};
     }
 
     private void shiftSubsequentSteps(
@@ -316,32 +410,133 @@ public class DiffAndPatchManager {
             List<PlanStep> remainingSteps) {
         if (delta == 0) return;
 
+        String editedKey = normalizeFileKey(fileName);
+
         for (PlanStep step : remainingSteps) {
-            if (!step.file.equals(fileName)) continue;
+            boolean sameFile = normalizeFileKey(step.file).equals(editedKey);
 
-            boolean shiftStart;
-            boolean shiftEnd;
+            if (sameFile) {
+                boolean shiftStart;
+                boolean shiftEnd;
 
-            if (completedAction == ActionType.INSERT_BEFORE || completedAction == ActionType.CREATE_FILE) {
-                shiftStart = step.startLine >= anchorLine;
-                shiftEnd = step.endLine >= anchorLine;
-            } else if (completedAction == ActionType.MODIFY) {
-                boolean insertAfterModifiedEnd = (step.actionType == ActionType.INSERT_AFTER && step.startLine == anchorLine);
-                shiftStart = (step.startLine > anchorLine) || insertAfterModifiedEnd;
-                shiftEnd = (step.endLine > anchorLine) || insertAfterModifiedEnd;
-            } else { // INSERT_AFTER
-                boolean sameLineInsertAfter = (step.actionType == ActionType.INSERT_AFTER && step.startLine == anchorLine);
-                shiftStart = (step.startLine > anchorLine) || sameLineInsertAfter;
-                shiftEnd = (step.endLine > anchorLine) || sameLineInsertAfter;
+                if (completedAction == ActionType.INSERT_BEFORE || completedAction == ActionType.CREATE_FILE) {
+                    shiftStart = step.startLine >= anchorLine;
+                    shiftEnd = step.endLine >= anchorLine;
+                } else if (completedAction == ActionType.MODIFY) {
+                    boolean insertAfterModifiedEnd = (step.actionType == ActionType.INSERT_AFTER && step.startLine == anchorLine);
+                    shiftStart = (step.startLine > anchorLine) || insertAfterModifiedEnd;
+                    shiftEnd = (step.endLine > anchorLine) || insertAfterModifiedEnd;
+                } else {
+                    boolean sameLineInsertAfter = (step.actionType == ActionType.INSERT_AFTER && step.startLine == anchorLine);
+                    shiftStart = (step.startLine > anchorLine) || sameLineInsertAfter;
+                    shiftEnd = (step.endLine > anchorLine) || sameLineInsertAfter;
+                }
+
+                if (shiftStart) {
+                    step.startLine += delta;
+                    step.endLine += delta;
+                } else if (shiftEnd) {
+                    step.endLine += delta;
+                }
             }
 
-            if (shiftStart) {
-                step.startLine += delta;
-                step.endLine += delta;
-            } else if (shiftEnd) {
-                step.endLine += delta;
+            step.conceptualChange = shiftLineNumbersInGoal(
+                    step.conceptualChange, sameFile, fileName, completedAction, anchorLine, delta);
+        }
+    }
+
+    private String shiftLineNumbersInGoal(
+            String goal,
+            boolean sameFile,
+            String editedFileName,
+            ActionType completedAction,
+            int anchorLine,
+            int delta) {
+        if (goal == null || goal.isBlank() || delta == 0) return goal;
+
+        String baseName = Paths.get(editedFileName).getFileName().toString();
+        Pattern explicitFileColonRef = Pattern.compile(
+                "(?i)\\b(" + Pattern.quote(baseName) + ":)(\\d+)(?:-(\\d+))?\\b");
+        Matcher fm = explicitFileColonRef.matcher(goal);
+        StringBuilder afterFileRef = new StringBuilder();
+        while (fm.find()) {
+            int s = Integer.parseInt(fm.group(2));
+            if (fm.group(3) != null) {
+                int e = Integer.parseInt(fm.group(3));
+                int[] shifted = shiftRange(s, e, completedAction, anchorLine, delta);
+                fm.appendReplacement(afterFileRef, Matcher.quoteReplacement(fm.group(1) + shifted[0] + "-" + shifted[1]));
+            } else {
+                int newS = shiftPoint(s, completedAction, anchorLine, delta);
+                fm.appendReplacement(afterFileRef, Matcher.quoteReplacement(fm.group(1) + newS));
             }
         }
+        fm.appendTail(afterFileRef);
+        String updated = afterFileRef.toString();
+
+        if (!sameFile) {
+            return updated;
+        }
+
+        Matcher lm = INLINE_LINE_REF_PATTERN.matcher(updated);
+        StringBuilder out = new StringBuilder();
+        while (lm.find()) {
+            String prefixBefore = updated.substring(Math.max(0, lm.start() - 40), lm.start());
+            Matcher otherFileCheck = Pattern.compile("([A-Za-z_][A-Za-z0-9_.-]*\\.cs)\\s*$").matcher(prefixBefore);
+            if (otherFileCheck.find() && !normalizeFileKey(otherFileCheck.group(1)).equals(normalizeFileKey(editedFileName))) {
+                lm.appendReplacement(out, Matcher.quoteReplacement(lm.group(0)));
+                continue;
+            }
+
+            int s = Integer.parseInt(lm.group(2));
+            if (lm.group(3) != null) {
+                int e = Integer.parseInt(lm.group(3));
+                int[] shifted = shiftRange(s, e, completedAction, anchorLine, delta);
+                lm.appendReplacement(out, Matcher.quoteReplacement(lm.group(1) + " " + shifted[0] + "-" + shifted[1]));
+            } else {
+                int newS = shiftPoint(s, completedAction, anchorLine, delta);
+                lm.appendReplacement(out, Matcher.quoteReplacement(lm.group(1) + " " + newS));
+            }
+        }
+        lm.appendTail(out);
+        return out.toString();
+    }
+
+    public String shiftManifestLines(
+            String manifest,
+            String editedFileName,
+            ActionType completedAction,
+            int anchorLine,
+            int delta) {
+        if (manifest == null || manifest.isBlank() || delta == 0) {
+            return manifest;
+        }
+        String editedKey = normalizeFileKey(editedFileName);
+        String[] lines = manifest.split("\\r?\\n", -1);
+        StringBuilder rebuilt = new StringBuilder();
+
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            Matcher fileMatch = MANIFEST_FILE_PATTERN.matcher(line);
+            if (fileMatch.find() && normalizeFileKey(fileMatch.group(1)).equals(editedKey)) {
+                Matcher lineMatch = MANIFEST_LINES_PATTERN.matcher(line);
+                if (lineMatch.find()) {
+                    int s = Integer.parseInt(lineMatch.group(2));
+                    String replacement;
+                    if (lineMatch.group(3) != null) {
+                        int e = Integer.parseInt(lineMatch.group(3));
+                        int[] shifted = shiftRange(s, e, completedAction, anchorLine, delta);
+                        replacement = lineMatch.group(1) + shifted[0] + "-" + shifted[1];
+                    } else {
+                        int newS = shiftPoint(s, completedAction, anchorLine, delta);
+                        replacement = lineMatch.group(1) + newS;
+                    }
+                    line = line.substring(0, lineMatch.start()) + replacement + line.substring(lineMatch.end());
+                }
+            }
+            rebuilt.append(line);
+            if (i < lines.length - 1) rebuilt.append("\n");
+        }
+        return rebuilt.toString();
     }
 
     private String generateNewFileDiff(String fileName, List<String> newLines) {
@@ -496,10 +691,6 @@ public class DiffAndPatchManager {
         return diff.toString();
     }
 
-    /**
-     * Exact Myers O(ND) diff with common prefix/suffix trimming.
-     * Falls back cleanly to block replace only if edit distance exceeds MAX_MYERS_EDIT_DISTANCE.
-     */
     private List<String> computeLineDiffMyers(List<String> a, List<String> b) {
         int prefix = 0;
         int maxPrefix = Math.min(a.size(), b.size());

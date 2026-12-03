@@ -1,14 +1,38 @@
+import java.io.IOException;
+import java.nio.file.Path;
+
 public class ThinkLoopExecutor {
 
     private final LlamaClient llamaClient;
     private final WorkflowLimits limits;
+    private final InteractionController interaction;
+    private final Path limitsFilePath;
 
     public ThinkLoopExecutor(LlamaClient llamaClient, WorkflowLimits limits) {
+        this(llamaClient, limits, null, null);
+    }
+
+    public ThinkLoopExecutor(
+            LlamaClient llamaClient,
+            WorkflowLimits limits,
+            InteractionController interaction,
+            Path limitsFilePath) {
         this.llamaClient = llamaClient;
         this.limits = limits;
+        this.interaction = interaction;
+        this.limitsFilePath = limitsFilePath;
     }
 
     public String executeLoop(String systemPrompt, String initialContext, int maxSteps) {
+        return executeLoop(systemPrompt, initialContext, maxSteps, false, false);
+    }
+
+    public String executeLoop(
+            String systemPrompt,
+            String initialContext,
+            int maxSteps,
+            boolean codeMode,
+            boolean allowLimitPrompt) {
         StringBuilder accumulatedThoughts = new StringBuilder();
         String currentContext = initialContext;
         String lastResponse = "";
@@ -18,12 +42,30 @@ public class ThinkLoopExecutor {
         for (int step = 1; step <= effectiveSteps; step++) {
             System.out.println("  [Think Loop] Step " + step + "/" + effectiveSteps + "...");
 
-            String prompt = currentContext;
-            if (accumulatedThoughts.length() > 0) {
-                prompt += "\n\n=== PREVIOUS INTERNAL THOUGHTS ===\n" + accumulatedThoughts;
+            String prompt = buildStepPrompt(currentContext, accumulatedThoughts);
+            if (accumulatedThoughts.length() > maxThoughtChars
+                    && llamaClient.wouldExceedContextBudget(systemPrompt, prompt)) {
+                condenseThoughts(accumulatedThoughts, maxThoughtChars);
+                prompt = buildStepPrompt(currentContext, accumulatedThoughts);
             }
 
-            String response = llamaClient.chatCompletion(systemPrompt, prompt);
+            String response;
+            try {
+                response = codeMode
+                        ? llamaClient.chatCompletionCode(systemPrompt, prompt)
+                        : llamaClient.chatCompletion(systemPrompt, prompt);
+            } catch (LlamaClient.ContextLimitExceededException cle) {
+                if (step > 1 && accumulatedThoughts.length() > 0) {
+                    System.out.println("  [Think Loop] Context limit hit on step " + step + ". Condensing prior thoughts and retrying...");
+                    condenseThoughts(accumulatedThoughts, maxThoughtChars);
+                    String retryPrompt = buildStepPrompt(currentContext, accumulatedThoughts);
+                    response = codeMode
+                            ? llamaClient.chatCompletionCode(systemPrompt, retryPrompt)
+                            : llamaClient.chatCompletion(systemPrompt, retryPrompt);
+                } else {
+                    throw cle;
+                }
+            }
             lastResponse = response;
 
             System.out.println("\n=== PARSED LLM RESPONSE (Step " + step + ") ===");
@@ -43,25 +85,32 @@ public class ThinkLoopExecutor {
 
             String thought = extractThought(response);
 
-            if ("CONTINUE_THINKING".equals(action) && step < effectiveSteps) {
+            if ("CONTINUE_THINKING".equals(action)) {
+                if (step >= effectiveSteps) {
+                    if (allowLimitPrompt && interaction != null) {
+                        int extra = interaction.awaitLimitIncreaseGate("Think Loop Steps", effectiveSteps);
+                        if (extra > 0) {
+                            effectiveSteps += extra;
+                            limits.setMaxThinkSteps(Math.max(limits.getMaxThinkSteps(), effectiveSteps));
+                            persistLimitsQuietly();
+                        } else {
+                            System.out.println("  [Think Loop] Continuing with current output.");
+                            return response;
+                        }
+                    } else {
+                        System.out.println("  [Think Loop] Reached configured step limit.");
+                        return response;
+                    }
+                }
+
                 System.out.println("  [Think Loop] LLM requested to continue thinking.");
                 if (!thought.isBlank()) {
                     accumulatedThoughts.append("Step ").append(step).append(" Thought: ").append(thought).append("\n");
                 }
 
-                if (accumulatedThoughts.length() > maxThoughtChars) {
-                    System.out.println("  [Think Loop] Condensing accumulated internal thoughts to respect user limit ("
-                            + maxThoughtChars + " chars)...");
-                    String condensed = llamaClient.summarizeInternalContext(
-                            "PREVIOUS INTERNAL THOUGHTS",
-                            accumulatedThoughts.toString()
-                    );
-                    accumulatedThoughts.setLength(0);
-                    accumulatedThoughts.append(condensed).append("\n");
-                }
-
                 if (step == effectiveSteps - 1) {
-                    currentContext += "\n\n[SYSTEM WARNING: Next step is your final step. You MUST output STAGE_ACTION: FINAL_OUTPUT and the requested payload.]";
+                    currentContext = initialContext
+                            + "\n\n[SYSTEM WARNING: Next step is your final step. You MUST output STAGE_ACTION: FINAL_OUTPUT and the requested payload.]";
                 }
             } else {
                 System.out.println("  [Think Loop] LLM reached final output.");
@@ -70,6 +119,33 @@ public class ThinkLoopExecutor {
         }
 
         return lastResponse;
+    }
+
+    private String buildStepPrompt(String baseContext, StringBuilder accumulatedThoughts) {
+        if (accumulatedThoughts.length() == 0) {
+            return baseContext;
+        }
+        return baseContext + "\n\n=== PREVIOUS INTERNAL THOUGHTS ===\n" + accumulatedThoughts;
+    }
+
+    private void condenseThoughts(StringBuilder accumulatedThoughts, int maxThoughtChars) {
+        System.out.println("  [Think Loop] Condensing accumulated internal thoughts to stay within context budget ("
+                + maxThoughtChars + " chars threshold)...");
+        String condensed = llamaClient.summarizeInternalContext(
+                "PREVIOUS INTERNAL THOUGHTS",
+                accumulatedThoughts.toString(),
+                limits.getMaxContextSplitDepth()
+        );
+        accumulatedThoughts.setLength(0);
+        accumulatedThoughts.append(condensed).append("\n");
+    }
+
+    private void persistLimitsQuietly() {
+        if (limitsFilePath == null) return;
+        try {
+            limits.save(limitsFilePath);
+        } catch (IOException ignored) {
+        }
     }
 
     private String extractThought(String response) {

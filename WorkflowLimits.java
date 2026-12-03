@@ -9,7 +9,7 @@ public class WorkflowLimits {
     private int maxPlanInspections = 8;
     private int maxPlanValidationRetries = 3;
     private int maxContextSplitDepth = 4;
-    private int maxTokens = 15000;
+    private int maxTokens = 24000;
     private int maxSummaryChunkChars = 10000;
     private int maxSummarizerSliceChars = 12000;
     private int maxAccumulatedThoughtChars = 3500;
@@ -17,6 +17,7 @@ public class WorkflowLimits {
     private int maxInspectChunkLines = 120;
     private int maxExecuteReadOnlyPaddingLines = 5;
     private int maxVerifyChunkChars = 9000;
+    private int maxReasoningChunks = 3500;
 
     public static WorkflowLimits defaults(int defaultMaxTokens) {
         WorkflowLimits limits = new WorkflowLimits();
@@ -63,6 +64,9 @@ public class WorkflowLimits {
     public int getMaxVerifyChunkChars() { return maxVerifyChunkChars; }
     public void setMaxVerifyChunkChars(int v) { this.maxVerifyChunkChars = Math.max(1, v); }
 
+    public int getMaxReasoningChunks() { return maxReasoningChunks; }
+    public void setMaxReasoningChunks(int v) { this.maxReasoningChunks = Math.max(0, v); }
+
     public void save(Path file) throws IOException {
         if (file.getParent() != null) {
             Files.createDirectories(file.getParent());
@@ -80,7 +84,8 @@ public class WorkflowLimits {
                 "maxInspectionNotesChars=" + maxInspectionNotesChars,
                 "maxInspectChunkLines=" + maxInspectChunkLines,
                 "maxExecuteReadOnlyPaddingLines=" + maxExecuteReadOnlyPaddingLines,
-                "maxVerifyChunkChars=" + maxVerifyChunkChars
+                "maxVerifyChunkChars=" + maxVerifyChunkChars,
+                "maxReasoningChunks=" + maxReasoningChunks
         ) + "\n";
         Files.writeString(file, content, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
     }
@@ -111,6 +116,7 @@ public class WorkflowLimits {
                     case "maxInspectChunkLines", "inspectLineChunkSize" -> limits.setMaxInspectChunkLines(val);
                     case "maxExecuteReadOnlyPaddingLines", "executeReadOnlyPaddingLines" -> limits.setMaxExecuteReadOnlyPaddingLines(val);
                     case "maxVerifyChunkChars", "verifyChunkChars" -> limits.setMaxVerifyChunkChars(val);
+                    case "maxReasoningChunks" -> limits.setMaxReasoningChunks(val);
                     default -> { }
                 }
             } catch (NumberFormatException ignored) {
@@ -133,11 +139,12 @@ public class WorkflowLimits {
                 "  - Max Plan Notes Buffer (chars):     %d%n" +
                 "  - Max Plan Inspect Chunk (lines):    %d%n" +
                 "  - Max Execute Padding (lines):       %d%n" +
-                "  - Max Verify Chunk Size (chars):     %d",
+                "  - Max Verify Chunk Size (chars):     %d%n" + 
+                "  - Max Reasoning Chunks (0=off):      %d",
                 maxThinkSteps, maxVerifyIterations, maxPlanInspections,
                 maxPlanValidationRetries, maxContextSplitDepth, maxTokens,
                 maxSummaryChunkChars, maxSummarizerSliceChars, maxAccumulatedThoughtChars,
                 maxInspectionNotesChars, maxInspectChunkLines, maxExecuteReadOnlyPaddingLines,
-                maxVerifyChunkChars);
+                maxVerifyChunkChars, maxReasoningChunks);
     }
 }

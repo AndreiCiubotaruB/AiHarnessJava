@@ -45,19 +45,11 @@ public abstract class AbstractWorkflowStage<I, O> {
 
     protected abstract O runStageLogic(I input) throws IOException;
 
-    /**
-     * Stage-specific recovery when the LLM returns a ContextLimitExceededException.
-     * Implementations split context without dropping required information.
-     */
     protected abstract O handleContextLimitExceeded(
             I input,
             LlamaClient.ContextLimitExceededException ex,
             int splitDepth) throws IOException;
 
-    /**
-     * Template method: executes stage logic with unified context-limit splitting
-     * and crash/error handling.
-     */
     public final O execute(I input) throws IOException {
         int splitDepth = 0;
         LlamaClient.ContextLimitExceededException lastContextEx = null;
@@ -95,11 +87,6 @@ public abstract class AbstractWorkflowStage<I, O> {
         }
     }
 
-    /**
-     * Unified crash/error handler inherited by all stages.
-     * Dispatches context-limit errors if invoked directly, triggers revert confirmation
-     * if any file changes exist on disk, and pings the user before aborting.
-     */
     protected O handleError(I input, Throwable error) throws IOException {
         if (error instanceof LlamaClient.ContextLimitExceededException cle
                 && limits.getMaxContextSplitDepth() > 0) {
@@ -185,7 +172,6 @@ public abstract class AbstractWorkflowStage<I, O> {
 
     protected String extractBlockAfter(String text, String header) {
         if (text == null) return "";
-        // Prefer the last occurrence of header at the start of a line
         int bestIdx = -1;
         int searchFrom = 0;
         while (searchFrom < text.length()) {
@@ -211,7 +197,18 @@ public abstract class AbstractWorkflowStage<I, O> {
         return text.substring(s + startMarker.length(), e).trim();
     }
 
-    protected String ensureCsExtension(String fileName) {
+    protected static String stripLastExtension(String fileName) {
+        if (fileName == null) return "";
+        String trimmed = fileName.trim();
+        int lastDot = trimmed.lastIndexOf('.');
+        int lastSep = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+        if (lastDot > lastSep) {
+            return trimmed.substring(0, lastDot);
+        }
+        return trimmed;
+    }
+
+    protected static String ensureCsExtension(String fileName) {
         String lower = fileName.toLowerCase(Locale.ROOT);
         if (lower.endsWith(".cs") || lower.endsWith(".summary")) {
             return fileName;

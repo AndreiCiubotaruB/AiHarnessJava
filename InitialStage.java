@@ -1,6 +1,7 @@
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 public class InitialStage extends AbstractWorkflowStage<String, String> {
@@ -96,47 +97,104 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
     }
 
     private UnderstandingOutput callUnderstandingDirect(String latestUnderstanding, String latestGuidance) {
-        String sysPrompt;
-        StringBuilder userPayload = new StringBuilder();
-
         if (latestGuidance == null || latestGuidance.isBlank()) {
-            sysPrompt = """
+            // Pass 1A (NoThink): Structure the raw prompt into the 3 sections verbatim
+            String specSysPrompt = """
                 You are a Technical Understanding Assistant for a C# coding agent.
-                Analyze the user prompt and translate it into a clear, concise, numbered technical specification so downstream stages only receive exact, actionable requirements.
+                Translate the USER PROMPT into a clear, concise, structured technical specification partitioned into three downstream sections.
                 Rules:
-                - Check for colloquialisms, coordinate-system shortcuts, or imprecise terms (such as calling a child control a window) and translate them to accurate C# terminology while noting any real ambiguities.
+                - Translate colloquialisms or imprecise terms (such as calling a child control a window) into accurate C# terminology.
+                - Always preserve exact full .cs filenames including multi-dot names (e.g., distinguish Form1.cs from Form1.Designer.cs; never collapse them to just Form1).
                 - Preserve EVERY explicit user requirement, naming rule, calculation, and target file without summarizing away details.
                 - Keep each numbered item concise, concrete, and self-contained (avoid verbose narrative paragraphs).
+                - Every distinct operation, layout/logic rule, and file responsibility MUST appear under REQUIREMENTS_AND_RULES.
+                - Every strict invariant, naming constraint, no-regression rule, and verification condition MUST appear under CONSTRAINTS_AND_ACCEPTANCE.
                 Output strictly in this format:
-                AMBIGUITIES: <NONE, or concise bullet list of technical ambiguities>
                 UNDERSTANDING:
-                Summary: <1-sentence goal naming the target C# files>
-                1. **<Step/Aspect Title>:** <concise technical requirement>
-                2. **<Step/Aspect Title>:** <concise technical requirement>
-                (continue numbering for each distinct operation, layout/logic rule, and file responsibility)
+                SCOPE_AND_FILES:
+                - Goal: <1-sentence goal>
+                - Target Files / Symbols: <exact .cs file names, classes, or controls mentioned, or "Determine from workspace summaries">
+                REQUIREMENTS_AND_RULES:
+                1. **<Step/Aspect Title>:** <concise technical requirement naming responsible file(s)>
+                2. **<Step/Aspect Title>:** <concise technical requirement naming responsible file(s)>
+                CONSTRAINTS_AND_ACCEPTANCE:
+                - <strict constraint, edge case, naming requirement, or acceptance check>
                 """;
-            userPayload.append("USER PROMPT:\n").append(latestUnderstanding);
-        } else {
-            sysPrompt = """
-                You are a Technical Understanding Assistant for a C# coding agent.
-                Update the PREVIOUS UNDERSTANDING using the LATEST GUIDANCE PROMPT.
+
+            System.out.println("  [Stage 1] Pass 1/2: Structuring specification (no-think)...");
+            String specResponse = llamaClient.chatCompletionNoThink(
+                    specSysPrompt,
+                    "USER PROMPT:\n" + latestUnderstanding
+            );
+            String understanding = extractBlockAfter(specResponse, "UNDERSTANDING:");
+            if (understanding.isBlank()) {
+                understanding = specResponse.trim();
+            }
+
+            // Pass 1B (Thinking): Check ONLY for genuine technical ambiguities (do not rewrite the spec)
+            String ambiguitySysPrompt = """
+                You are a Technical Ambiguity Reviewer for a coding agent.
+                Evaluate ONLY the 4 checklist items below by comparing USER PROMPT against STRUCTURED SPECIFICATION.
                 Rules:
-                - Keep all unaffected numbered items from PREVIOUS UNDERSTANDING intact.
-                - Apply the LATEST GUIDANCE PROMPT accurately without dropping or summarizing away any requirement.
-                - Maintain the concise numbered technical specification format (avoid verbose narrative paragraphs).
+                - Evaluate each of the 4 checks once and stop. Do NOT invent extra categories.
+                - Do NOT rewrite the specification.
+                - Do NOT flag missing source-code details (line numbers, class internals, exact existing method names) — later stages inspect the codebase.
+                - Mark a check OK unless a genuine ambiguity blocks planning.
                 Output strictly in this format:
-                AMBIGUITIES: <NONE, or any remaining technical ambiguities>
-                UNDERSTANDING:
-                Summary: <1-sentence goal naming the target C# files>
-                1. **<Step/Aspect Title>:** <concise technical requirement>
-                2. **<Step/Aspect Title>:** <concise technical requirement>
-                (continue numbering for each distinct operation, layout/logic rule, and file responsibility)
+                CHECK_1_SCOPE_AND_FILES: <OK, or 1 concise sentence stating what target file/scope is unclear>
+                CHECK_2_TERMINOLOGY: <OK, or 1 concise sentence stating any colloquial or ambiguous technical term>
+                CHECK_3_MISSING_VALUES_OR_RULES: <OK, or 1 concise sentence stating any missing threshold, naming rule, or behavior>
+                CHECK_4_CONTRADICTIONS: <OK, or 1 concise sentence stating any conflicting requirement>
+                AMBIGUITIES: <NONE if all 4 checks are OK, otherwise concise bullet list of only the non-OK items>
                 """;
-            userPayload.append("PREVIOUS UNDERSTANDING:\n").append(latestUnderstanding).append("\n\n")
-                       .append("LATEST GUIDANCE PROMPT:\n").append(latestGuidance);
+
+            System.out.println("  [Stage 1] Pass 2/2: Checking for ambiguities (thinking)...");
+            String ambiguityPayload = "USER PROMPT:\n" + latestUnderstanding
+                    + "\n\nSTRUCTURED SPECIFICATION:\n" + understanding;
+            String ambiguityResponse = llamaClient.chatCompletion(ambiguitySysPrompt, ambiguityPayload);
+            String ambiguities = extractBlockAfter(ambiguityResponse, "AMBIGUITIES:");
+            if (ambiguities.isBlank()) {
+                ambiguities = "NONE";
+            }
+
+            return new UnderstandingOutput(ambiguities, understanding);
         }
 
-        String response = llamaClient.chatCompletion(sysPrompt, userPayload.toString());
+        // Guided iteration: keep thinking mode intact
+        String guidedSysPrompt = """
+            You are a Technical Understanding Assistant for a C# coding agent.
+            Update the PREVIOUS UNDERSTANDING using the LATEST GUIDANCE PROMPT.
+            Rules:
+            - Keep all unaffected items across SCOPE_AND_FILES, REQUIREMENTS_AND_RULES, and CONSTRAINTS_AND_ACCEPTANCE intact.
+            - Apply the LATEST GUIDANCE PROMPT accurately without dropping or summarizing away any requirement.
+            - Always preserve exact full .cs filenames including multi-dot names (e.g., distinguish Form1.cs from Form1.Designer.cs; never collapse them to just Form1).
+            - Maintain the exact three-section format (avoid verbose narrative paragraphs).
+            Output strictly in this format:
+            AMBIGUITIES: <NONE, or any remaining technical ambiguities>
+            UNDERSTANDING:
+            SCOPE_AND_FILES:
+            - Goal: <1-sentence goal>
+            - Target Files / Symbols: <exact .cs file names, classes, or controls mentioned, or "Determine from workspace summaries">
+            REQUIREMENTS_AND_RULES:
+            1. **<Step/Aspect Title>:** <concise technical requirement naming responsible file(s)>
+            2. **<Step/Aspect Title>:** <concise technical requirement naming responsible file(s)>
+            CONSTRAINTS_AND_ACCEPTANCE:
+            - <strict constraint, edge case, naming requirement, or acceptance check>
+            """;
+
+        String userPayload = "PREVIOUS UNDERSTANDING:\n" + latestUnderstanding + "\n\n"
+                + "LATEST GUIDANCE PROMPT:\n" + latestGuidance;
+        String response = llamaClient.chatCompletion(guidedSysPrompt, userPayload);
+        String ambiguities = extractField(response, "AMBIGUITIES:");
+        String understanding = extractBlockAfter(response, "UNDERSTANDING:");
+        int trailingAmbIdx = understanding.indexOf("\nAMBIGUITIES:");
+        if (trailingAmbIdx != -1) {
+            understanding = understanding.substring(0, trailingAmbIdx).trim();
+        }
+        return new UnderstandingOutput(ambiguities, understanding);
+    }
+
+    private UnderstandingOutput parseUnderstandingResponse(String response) {
         String ambiguities = extractField(response, "AMBIGUITIES:");
         String understanding = extractBlockAfter(response, "UNDERSTANDING:");
         int trailingAmbIdx = understanding.indexOf("\nAMBIGUITIES:");
@@ -203,7 +261,7 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
     }
 
     private UnderstandingOutput integrateChunk(UnderstandingOutput existing, String nextChunk, int depth) {
-        String integrateGuidance = "Also incorporate ALL requirements from this continuation of the user prompt as additional numbered items without dropping any earlier detail:\n" + nextChunk;
+        String integrateGuidance = "Also incorporate ALL requirements from this continuation of the user prompt into SCOPE_AND_FILES, REQUIREMENTS_AND_RULES, and CONSTRAINTS_AND_ACCEPTANCE without dropping any earlier detail:\n" + nextChunk;
         try {
             UnderstandingOutput merged = callUnderstandingDirect(existing.understanding(), integrateGuidance);
             String combinedAmb = combineAmbiguities(existing.ambiguities(), merged.ambiguities());
@@ -216,8 +274,34 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
 
     private UnderstandingOutput mergeUnderstandings(UnderstandingOutput first, UnderstandingOutput second) {
         String combinedAmb = combineAmbiguities(first.ambiguities(), second.ambiguities());
-        String combinedUnderstanding = (first.understanding().trim() + "\n\n" + second.understanding().trim()).trim();
-        return new UnderstandingOutput(combinedAmb, combinedUnderstanding);
+        Map<String, String> m1 = PromptLedger.parseStructuredUnderstanding(first.understanding());
+        Map<String, String> m2 = PromptLedger.parseStructuredUnderstanding(second.understanding());
+
+        boolean hasSections = !m1.get(PromptLedger.SECTION_SCOPE).isBlank()
+                || !m1.get(PromptLedger.SECTION_REQUIREMENTS).isBlank()
+                || !m2.get(PromptLedger.SECTION_SCOPE).isBlank()
+                || !m2.get(PromptLedger.SECTION_REQUIREMENTS).isBlank();
+
+        if (!hasSections) {
+            String combinedUnderstanding = (first.understanding().trim() + "\n\n" + second.understanding().trim()).trim();
+            return new UnderstandingOutput(combinedAmb, combinedUnderstanding);
+        }
+
+        StringBuilder sb = new StringBuilder();
+        appendMergedSection(sb, PromptLedger.SECTION_SCOPE, m1.get(PromptLedger.SECTION_SCOPE), m2.get(PromptLedger.SECTION_SCOPE));
+        appendMergedSection(sb, PromptLedger.SECTION_REQUIREMENTS, m1.get(PromptLedger.SECTION_REQUIREMENTS), m2.get(PromptLedger.SECTION_REQUIREMENTS));
+        appendMergedSection(sb, PromptLedger.SECTION_CONSTRAINTS, m1.get(PromptLedger.SECTION_CONSTRAINTS), m2.get(PromptLedger.SECTION_CONSTRAINTS));
+        return new UnderstandingOutput(combinedAmb, sb.toString().trim());
+    }
+
+    private void appendMergedSection(StringBuilder sb, String header, String firstPart, String secondPart) {
+        String a = firstPart == null ? "" : firstPart.trim();
+        String b = secondPart == null ? "" : secondPart.trim();
+        if (a.isEmpty() && b.isEmpty()) return;
+        sb.append(header).append("\n");
+        if (!a.isEmpty()) sb.append(a).append("\n");
+        if (!b.isEmpty() && !b.equals(a)) sb.append(b).append("\n");
+        sb.append("\n");
     }
 
     private String combineAmbiguities(String a, String b) {

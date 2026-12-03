@@ -10,6 +10,22 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
     public record PlanResult(List<DiffAndPatchManager.PlanStep> steps, String generalPlan, String rawTargetsBlock) {}
     private record InspectedSpan(String file, int start, int end) {}
     private record LineRange(int start, int end) {}
+    private record RelevantItem(String file, String type, String name, int startLine, int endLine, String summaryExcerpt, String rawLine) {}
+    private record FilePlanPart(String label, String file, String exactNames, String summary, String rawSteps) {}
+    private record PreparedItemContext(RelevantItem item, String contextBlock, boolean usedSummaryFallback) {}
+
+    private static final int MAX_OUTLINE_LANDMARKS = 90;
+
+    private static final int DIRECT_SNIPPET_MAX_LINES = 60;
+    private static final int DIRECT_UNDERSTANDING_MAX_CHARS = 2200;
+
+    private static final Pattern INSPECT_OUTLINE_PATTERN = Pattern.compile("(?m)^(?:STAGE_ACTION:\\s*)?INSPECT_OUTLINE\\s+([^:\\s]+):(\\d+)-(\\d+)");
+    private static final Pattern INSPECT_LINES_PATTERN = Pattern.compile("(?m)^(?:STAGE_ACTION:\\s*)?INSPECT_LINES\\s+([^:\\s]+):(\\d+)-(\\d+)");
+    private static final Pattern INSPECT_SUMMARY_PATTERN = Pattern.compile("(?m)^(?:STAGE_ACTION:\\s*)?INSPECT_SUMMARY\\s+([^\\s]+)");
+    private static final Pattern RELEVANT_ITEM_PATTERN = Pattern.compile(
+            "FILE:\\s*([^|]+)\\|\\s*TYPE:\\s*([^|]+)\\|\\s*NAME:\\s*([^|]+)\\|\\s*LINES:\\s*(\\d+)(?:-(\\d+))?(?:\\s*\\|\\s*SUMMARY_EXCERPT:\\s*(.+))?",
+            Pattern.CASE_INSENSITIVE
+    );
 
     private int activeMaxInspectChunkLines;
     private boolean forceFilePartitionedPlanning = false;
@@ -46,13 +62,18 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         while (true) {
             System.out.println("\n--- STAGE 3: PLAN ---");
 
-            String response = executePlanWithContextRecovery(
-                    ledger,
-                    relevantItemsManifest,
-                    contextLatestPlan,
-                    "",
-                    forceFilePartitionedPlanning ? 1 : 0
-            );
+            String response;
+            if (contextLatestPlan.isBlank() && ledger.getLatestPlanGuidance().isBlank()) {
+                response = executePerFileAndCumulatePlan(ledger, relevantItemsManifest);
+            } else {
+                response = executePlanWithContextRecovery(
+                        ledger,
+                        relevantItemsManifest,
+                        contextLatestPlan,
+                        "",
+                        forceFilePartitionedPlanning ? 1 : 0
+                );
+            }
 
             String generalPlan = extractBetween(response, "GENERAL_PLAN:", "TARGETS_TO_MODIFY:");
             String rawTargetsBlock = extractBlockAfter(response, "TARGETS_TO_MODIFY:");
@@ -63,6 +84,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             List<DiffAndPatchManager.PlanStep> steps = parseTargetManifest(rawTargetsBlock);
             String renderedPlan = "GENERAL_PLAN:\n" + generalPlan + "\n\nTARGETS_TO_MODIFY:\n" + rawTargetsBlock;
 
+            InteractionController.printDelimiter();
             System.out.println("\n[Generated General Plan]");
             System.out.println(generalPlan.isEmpty() ? "(No general plan parsed)" : generalPlan);
 
@@ -98,9 +120,689 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             int splitDepth) throws IOException {
         this.activeMaxInspectChunkLines = Math.max(1, limits.getMaxInspectChunkLines() >> splitDepth);
         this.forceFilePartitionedPlanning = true;
-        System.out.printf("  [Stage 3 Split Recovery] Enabling file-partitioned planning and max %d-line inspection chunks.%n",
+        System.out.printf("  [Stage 3 Split Recovery] Enabling partitioned planning and max %d-line inspection chunks.%n",
                 activeMaxInspectChunkLines);
         return runStageLogic(input);
+    }
+
+    private String executePerFileAndCumulatePlan(PromptLedger ledger, String relevantItemsManifest) throws IOException {
+        List<RelevantItem> items = parseRelevantItemsForPlanning(relevantItemsManifest);
+        if (items.isEmpty()) {
+            String direct = executePlanWithContextRecovery(ledger, relevantItemsManifest, "", "", forceFilePartitionedPlanning ? 1 : 0);
+            return checkAndRepairUnderstandingCoverageOnce(ledger.getApprovedUnderstanding(), relevantItemsManifest, direct);
+        }
+
+        Map<String, List<RelevantItem>> itemsByFile = new LinkedHashMap<>();
+        for (RelevantItem item : items) {
+            itemsByFile.computeIfAbsent(item.file(), k -> new ArrayList<>()).add(item);
+        }
+
+        String fullUnderstanding = ledger.getApprovedUnderstanding();
+        String compactIndex = buildCompactManifestIndex(items);
+        List<FilePlanPart> filePlans = new ArrayList<>();
+        List<InspectedSpan> inspectedSpans = new ArrayList<>();
+        int[] sharedInspectionBudgetUsed = new int[]{0};
+        String inheritedExactNames = "";
+
+        System.out.printf("[Plan] Phase 1: Planning across %d file(s) with token-budgeted batching...%n",
+                itemsByFile.size());
+
+        int fileIdx = 0;
+        for (var entry : itemsByFile.entrySet()) {
+            fileIdx++;
+            String fileName = entry.getKey();
+            List<RelevantItem> fileItems = entry.getValue();
+            System.out.printf("%n[Plan File %d/%d] %s (%d relevant item(s))%n",
+                    fileIdx, itemsByFile.size(), fileName, fileItems.size());
+
+            List<FilePlanPart> parts = planFileWithBudget(
+                    fullUnderstanding,
+                    relevantItemsManifest,
+                    compactIndex,
+                    fileName,
+                    fileItems,
+                    inheritedExactNames,
+                    inspectedSpans,
+                    sharedInspectionBudgetUsed
+            );
+            for (FilePlanPart part : parts) {
+                filePlans.add(part);
+                inheritedExactNames = combineCsvNames(inheritedExactNames, part.exactNames());
+            }
+        }
+
+        String unifiedResponse;
+        if (filePlans.isEmpty()) {
+            System.out.println("[Plan] No file plans emitted changes; running direct workspace planning pass...");
+            unifiedResponse = executePlanWithContextRecovery(ledger, relevantItemsManifest, "", "", forceFilePartitionedPlanning ? 1 : 0);
+        } else if (filePlans.size() == 1) {
+            FilePlanPart only = filePlans.get(0);
+            unifiedResponse = "THOUGHT: Single-file plan completed.\n"
+                    + "STAGE_ACTION: FINAL_OUTPUT\n"
+                    + "GENERAL_PLAN:\n"
+                    + "EXACT_NAMES: " + (only.exactNames().isBlank() ? "NONE" : only.exactNames()) + "\n"
+                    + "SUMMARY: " + only.summary() + "\n"
+                    + "TARGETS_TO_MODIFY:\n"
+                    + only.rawSteps();
+        } else {
+            System.out.printf("%n[Plan] Phase 2: Cumulating and cross-checking %d file/batch plan(s)...%n", filePlans.size());
+            unifiedResponse = cumulateFilePlansWithRecovery(ledger, fullUnderstanding, compactIndex, filePlans, "", 0);
+        }
+
+        String validated = validateAndRepairCumulatedPlan(ledger, relevantItemsManifest, unifiedResponse, inspectedSpans);
+        return checkAndRepairUnderstandingCoverageOnce(fullUnderstanding, relevantItemsManifest, validated);
+    }
+
+    private List<RelevantItem> parseRelevantItemsForPlanning(String manifest) {
+        List<RelevantItem> items = new ArrayList<>();
+        if (manifest == null || manifest.isBlank()) return items;
+
+        for (String line : manifest.split("\\r?\\n")) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty()) continue;
+            Matcher m = RELEVANT_ITEM_PATTERN.matcher(trimmed);
+            if (m.find()) {
+                String file = m.group(1).trim();
+                if (isSummaryPath(file)) continue;
+                String type = m.group(2).trim().toUpperCase(Locale.ROOT);
+                String name = m.group(3).trim();
+                int s = Integer.parseInt(m.group(4).trim());
+                int e = (m.group(5) != null) ? Integer.parseInt(m.group(5).trim()) : s;
+                String summary = (m.group(6) != null) ? m.group(6).trim() : "";
+                items.add(new RelevantItem(file, type, name, Math.min(s, e), Math.max(s, e), summary, trimmed));
+            }
+        }
+        return items;
+    }
+
+    private List<FilePlanPart> planFileWithBudget(
+            String fullUnderstanding,
+            String relevantItemsManifest,
+            String compactIndex,
+            String fileName,
+            List<RelevantItem> fileItems,
+            String inheritedExactNames,
+            List<InspectedSpan> inspectedSpans,
+            int[] sharedInspectionBudgetUsed) throws IOException {
+
+        Path filePath = workspaceDir.resolve(fileName);
+        String sysPrompt = fileSysPrompt();
+        String baseHeader = buildFilePlanBaseHeader(fullUnderstanding, fileName, compactIndex, inheritedExactNames);
+
+        List<PreparedItemContext> preparedItems = new ArrayList<>();
+        for (RelevantItem item : fileItems) {
+            preparedItems.add(prepareItemContextForFilePlan(
+                    sysPrompt, baseHeader, filePath, item, inspectedSpans));
+        }
+
+        List<List<PreparedItemContext>> batches = new ArrayList<>();
+        List<PreparedItemContext> currentBatch = new ArrayList<>();
+        StringBuilder currentItemsText = new StringBuilder();
+        int maxBatchChars = Math.max(limits.getMaxSummaryChunkChars(), 8000);
+
+        for (PreparedItemContext pic : preparedItems) {
+            String candidate = baseHeader + "\n\n=== TARGET FILE ITEMS & CODE ===\n"
+                    + currentItemsText + pic.contextBlock() + "\n\n";
+            boolean tooLargeForBatch = (currentItemsText.length() + pic.contextBlock().length() > maxBatchChars)
+                    || llamaClient.wouldExceedContextBudget(sysPrompt, candidate);
+            if (!currentBatch.isEmpty() && tooLargeForBatch) {
+                batches.add(currentBatch);
+                currentBatch = new ArrayList<>();
+                currentItemsText.setLength(0);
+            }
+            currentBatch.add(pic);
+            currentItemsText.append(pic.contextBlock()).append("\n\n");
+        }
+        if (!currentBatch.isEmpty()) {
+            batches.add(currentBatch);
+        }
+
+        if (batches.size() > 1) {
+            System.out.printf("  [Plan Budget] %s split into %d function/item batches to fit context budget.%n",
+                    fileName, batches.size());
+        }
+
+        List<FilePlanPart> results = new ArrayList<>();
+        String runningExactNames = inheritedExactNames;
+        for (int b = 0; b < batches.size(); b++) {
+            String batchLabel = batches.size() == 1 ? fileName : (fileName + " [Batch " + (b + 1) + "/" + batches.size() + "]");
+            FilePlanPart part = planFileBatchWithRecovery(
+                    fullUnderstanding,
+                    relevantItemsManifest,
+                    compactIndex,
+                    fileName,
+                    batchLabel,
+                    batches.get(b),
+                    runningExactNames,
+                    inspectedSpans,
+                    sharedInspectionBudgetUsed,
+                    0
+            );
+            if (part != null) {
+                results.add(part);
+                runningExactNames = combineCsvNames(runningExactNames, part.exactNames());
+            }
+        }
+        return results;
+    }
+
+    private PreparedItemContext prepareItemContextForFilePlan(
+            String sysPrompt,
+            String baseHeader,
+            Path filePath,
+            RelevantItem item,
+            List<InspectedSpan> inspectedSpans) throws IOException {
+
+        int spanLines = item.endLine() - item.startLine() + 1;
+        boolean isWholeClassSpan = "CLASS".equals(item.type()) || "STRUCT".equals(item.type());
+
+        if (!Files.exists(filePath)) {
+            return new PreparedItemContext(item,
+                    "--- ITEM: " + item.rawLine() + " ---\n(File does not exist yet on disk)", false);
+        }
+
+        if (isWholeClassSpan && spanLines > activeMaxInspectChunkLines) {
+            String outline = buildDeterministicOutline(filePath, item.startLine(), item.endLine());
+            inspectedSpans.add(new InspectedSpan(item.file(), item.startLine(), item.endLine()));
+            return new PreparedItemContext(item,
+                    "--- ITEM: " + item.rawLine() + " ---\n[STRUCTURAL OUTLINE]\n" + outline, false);
+        }
+
+        String numberedCode = readNumberedLinesSlice(filePath, item.startLine(), item.endLine());
+        String codeBlock = "--- ITEM: " + item.rawLine() + " ---\n[SOURCE LINES "
+                + item.startLine() + "-" + item.endLine() + "]\n" + numberedCode;
+
+        String soloPrompt = baseHeader + "\n\n=== TARGET FILE ITEMS & CODE ===\n" + codeBlock;
+        boolean fitsInBudget = !llamaClient.wouldExceedContextBudget(sysPrompt, soloPrompt)
+                && (spanLines <= activeMaxInspectChunkLines || "VARIABLE".equals(item.type()));
+
+        if (fitsInBudget) {
+            inspectedSpans.add(new InspectedSpan(item.file(), item.startLine(), item.endLine()));
+            return new PreparedItemContext(item, codeBlock, false);
+        }
+
+        return buildOversizedFunctionSummaryFallback(filePath, item, inspectedSpans);
+    }
+
+    private PreparedItemContext buildOversizedFunctionSummaryFallback(
+            Path filePath,
+            RelevantItem item,
+            List<InspectedSpan> inspectedSpans) throws IOException {
+        int spanLines = item.endLine() - item.startLine() + 1;
+        System.out.printf("  [Plan Notice] %s '%s' in %s (Lines %d-%d, %d lines) exceeds the LLM context/token budget.%n"
+                + "                Falling back to its summary + structural outline — the plan for this function may be less accurate.%n",
+                item.type(), item.name(), item.file(), item.startLine(), item.endLine(), spanLines);
+
+        String summaryText = item.summaryExcerpt().isBlank()
+                ? "(No summary excerpt available in manifest)"
+                : item.summaryExcerpt();
+        String outline = Files.exists(filePath)
+                ? buildDeterministicOutline(filePath, item.startLine(), item.endLine())
+                : "";
+        inspectedSpans.add(new InspectedSpan(item.file(), item.startLine(), item.endLine()));
+
+        String fallbackBlock = "--- ITEM (SUMMARY FALLBACK - TOO LARGE FOR FULL CODE): " + item.rawLine() + " ---\n"
+                + "SUMMARY: " + summaryText + "\n"
+                + (outline.isBlank() ? "" : "[STRUCTURAL OUTLINE / ANCHOR LINES]\n" + outline);
+        return new PreparedItemContext(item, fallbackBlock, true);
+    }
+
+    private FilePlanPart planFileBatchWithRecovery(
+            String fullUnderstanding,
+            String relevantItemsManifest,
+            String compactIndex,
+            String fileName,
+            String batchLabel,
+            List<PreparedItemContext> batch,
+            String inheritedExactNames,
+            List<InspectedSpan> inspectedSpans,
+            int[] sharedInspectionBudgetUsed,
+            int depth) throws IOException {
+
+        String sysPrompt = fileSysPrompt();
+        String baseHeader = buildFilePlanBaseHeader(fullUnderstanding, fileName, compactIndex, inheritedExactNames);
+        StringBuilder itemsSection = new StringBuilder();
+        for (PreparedItemContext pic : batch) {
+            itemsSection.append(pic.contextBlock()).append("\n\n");
+        }
+        String basePrompt = baseHeader + "\n\n=== TARGET FILE ITEMS & CODE (" + batchLabel + ") ===\n"
+                + itemsSection.toString().trim();
+
+        List<String> localNotes = new ArrayList<>();
+        Set<String> alreadyInspected = new HashSet<>();
+        int localValidationRetries = 0;
+
+        while (true) {
+            String notesBlock = formatInspectionNotesIfNeeded(sysPrompt, basePrompt, localNotes, false);
+            String currentPrompt = notesBlock.isBlank()
+                    ? basePrompt
+                    : basePrompt + "\n\n=== EXTRACTED INSPECTION NOTES ===\n" + notesBlock;
+
+            String response;
+            try {
+                response = llamaClient.chatCompletion(sysPrompt, currentPrompt);
+            } catch (LlamaClient.ContextLimitExceededException cle) {
+                if (!localNotes.isEmpty()) {
+                    String condensed = formatInspectionNotesIfNeeded(sysPrompt, basePrompt, localNotes, true);
+                    response = llamaClient.chatCompletion(
+                            sysPrompt, basePrompt + "\n\n=== EXTRACTED INSPECTION NOTES ===\n" + condensed);
+                } else if (batch.size() >= 2 && depth < limits.getMaxContextSplitDepth()) {
+                    int mid = batch.size() / 2;
+                    System.out.printf("  [Plan Budget] Context limit hit on %s; splitting %d items into 2 batches (depth %d)...%n",
+                            batchLabel, batch.size(), depth + 1);
+                    FilePlanPart left = planFileBatchWithRecovery(
+                            fullUnderstanding, relevantItemsManifest, compactIndex, fileName,
+                            batchLabel + " [1/2]", batch.subList(0, mid), inheritedExactNames,
+                            inspectedSpans, sharedInspectionBudgetUsed, depth + 1);
+                    String nextNames = combineCsvNames(inheritedExactNames, left == null ? "" : left.exactNames());
+                    FilePlanPart right = planFileBatchWithRecovery(
+                            fullUnderstanding, relevantItemsManifest, compactIndex, fileName,
+                            batchLabel + " [2/2]", batch.subList(mid, batch.size()), nextNames,
+                            inspectedSpans, sharedInspectionBudgetUsed, depth + 1);
+                    return mergeTwoFilePlanParts(batchLabel, fileName, left, right);
+                } else if (batch.size() == 1 && !batch.get(0).usedSummaryFallback()) {
+                    Path filePath = workspaceDir.resolve(fileName);
+                    PreparedItemContext fallback = buildOversizedFunctionSummaryFallback(filePath, batch.get(0).item(), inspectedSpans);
+                    return planFileBatchWithRecovery(
+                            fullUnderstanding, relevantItemsManifest, compactIndex, fileName,
+                            batchLabel, List.of(fallback), inheritedExactNames,
+                            inspectedSpans, sharedInspectionBudgetUsed, depth + 1);
+                } else {
+                    throw cle;
+                }
+            }
+
+            Matcher outlineMatch = INSPECT_OUTLINE_PATTERN.matcher(response);
+            if (outlineMatch.find()) {
+                if (!consumeInspectionSlot(sharedInspectionBudgetUsed)) {
+                    localNotes.add("[SYSTEM: Inspection budget reached. Emit FILE_STEPS now using existing facts.]");
+                    continue;
+                }
+                String fName = ensureCsExtension(outlineMatch.group(1).trim());
+                int s = Integer.parseInt(outlineMatch.group(2));
+                int e = Integer.parseInt(outlineMatch.group(3));
+                int start = Math.min(s, e);
+                int end = Math.max(s, e);
+                String key = "OUTLINE:" + fName + ":" + start + "-" + end;
+                if (!alreadyInspected.add(key)) {
+                    localNotes.add("[" + fName + ":" + start + "-" + end + "] Outline already provided. Emit FILE_STEPS now.");
+                    continue;
+                }
+                String outline = buildDeterministicOutline(workspaceDir.resolve(fName), start, end);
+                inspectedSpans.add(new InspectedSpan(fName, start, end));
+                localNotes.add("=== OUTLINE (" + fName + ":" + start + "-" + end + ") ===\n" + outline);
+                continue;
+            }
+
+            Matcher lineMatch = INSPECT_LINES_PATTERN.matcher(response);
+            if (lineMatch.find()) {
+                if (!consumeInspectionSlot(sharedInspectionBudgetUsed)) {
+                    localNotes.add("[SYSTEM: Inspection budget reached. Emit FILE_STEPS now using existing facts.]");
+                    continue;
+                }
+                String fName = ensureCsExtension(lineMatch.group(1).trim());
+                int s = Integer.parseInt(lineMatch.group(2));
+                int e = Integer.parseInt(lineMatch.group(3));
+                int start = Math.min(s, e);
+                int end = Math.max(s, e);
+                String key = "LINES:" + fName + ":" + start + "-" + end;
+                String reason = extractField(response, "INSPECT_REASON:");
+                if (!alreadyInspected.add(key)) {
+                    localNotes.add("[" + fName + ":" + start + "-" + end + "] Already inspected. Emit FILE_STEPS now.");
+                    continue;
+                }
+                String finding = inspectSingleSnippet(fullUnderstanding, relevantItemsManifest, "", fName, start, end, reason);
+                inspectedSpans.add(new InspectedSpan(fName, start, end));
+                localNotes.add("=== FINDING (" + fName + ":" + start + "-" + end + ") ===\n" + finding);
+                continue;
+            }
+
+            Matcher sumMatch = INSPECT_SUMMARY_PATTERN.matcher(response);
+            if (sumMatch.find()) {
+                if (!consumeInspectionSlot(sharedInspectionBudgetUsed)) {
+                    localNotes.add("[SYSTEM: Inspection budget reached. Emit FILE_STEPS now using existing facts.]");
+                    continue;
+                }
+                String fName = ensureCsExtension(sumMatch.group(1).trim());
+                String key = "SUMMARY:" + fName;
+                String reason = extractField(response, "INSPECT_REASON:");
+                if (!alreadyInspected.add(key)) {
+                    localNotes.add("[Summary " + fName + "] Already inspected. Emit FILE_STEPS now.");
+                    continue;
+                }
+                String finding = inspectSingleSummary(fullUnderstanding, relevantItemsManifest, "", fName, reason);
+                localNotes.add("=== SUMMARY FINDING (" + fName + ") ===\n" + finding);
+                continue;
+            }
+
+            String needed = extractField(response, "FILE_NEEDED:").toUpperCase(Locale.ROOT);
+            String rawSteps = extractBlockAfter(response, "FILE_STEPS:");
+            if (needed.contains("NO") && !needed.contains("YES")) {
+                System.out.printf("  -> [File Skipped] No edits needed in %s.%n", batchLabel);
+                return null;
+            }
+            if (rawSteps.isBlank() || rawSteps.trim().toUpperCase(Locale.ROOT).startsWith("NONE")) {
+                return null;
+            }
+
+            List<DiffAndPatchManager.PlanStep> steps = parseTargetManifest(rawSteps);
+            String structuralError = validatePlanStepsAgainstFiles(steps, relevantItemsManifest, inspectedSpans);
+            if (!structuralError.isBlank()) {
+                if (localValidationRetries >= limits.getMaxPlanValidationRetries()) {
+                    int extra = interaction.awaitLimitIncreaseGate("Plan Validation Retries", limits.getMaxPlanValidationRetries());
+                    if (extra > 0) {
+                        limits.setMaxPlanValidationRetries(limits.getMaxPlanValidationRetries() + extra);
+                        persistLimitsQuietly();
+                    } else {
+                        return new FilePlanPart(batchLabel, fileName, extractField(response, "EXACT_NAMES:"),
+                                extractField(response, "FILE_SUMMARY:"), rawSteps);
+                    }
+                }
+                localValidationRetries++;
+                System.out.printf("  [File Structure Validation] Fixing %s (retry %d)...%n", batchLabel, localValidationRetries);
+                localNotes.add("=== STRUCTURE VALIDATION ERRORS ===\n" + structuralError);
+                continue;
+            }
+
+            System.out.printf("  -> [File Planned] %d step(s) drafted for %s.%n", steps.size(), batchLabel);
+            return new FilePlanPart(batchLabel, fileName, extractField(response, "EXACT_NAMES:"),
+                    extractField(response, "FILE_SUMMARY:"), rawSteps);
+        }
+    }
+
+    private boolean consumeInspectionSlot(int[] usedCounter) {
+        if (usedCounter[0] >= limits.getMaxPlanInspections()) {
+            int extra = interaction.awaitLimitIncreaseGate("Plan Inspections", limits.getMaxPlanInspections());
+            if (extra > 0) {
+                limits.setMaxPlanInspections(limits.getMaxPlanInspections() + extra);
+                persistLimitsQuietly();
+            } else {
+                return false;
+            }
+        }
+        usedCounter[0]++;
+        return true;
+    }
+
+    private String fileSysPrompt() {
+        return """
+            Plan ALL concrete modification steps required in the TARGET FILE items below to satisfy APPROVED UNDERSTANDING.
+            - DO NOT write full C# code implementations.
+            - NEVER target .summary files or SummarizedCS files; always use the exact full `.cs` filename including multi-dot suffixes (e.g., `ClassName.Designer.cs` vs `ClassName.cs`, never shorten to `ClassName`).
+            - Do NOT call INSPECT_OUTLINE or INSPECT_LINES for line ranges already shown under TARGET FILE ITEMS & CODE. Only inspect if a specific needed anchor line is missing from the provided code.
+            - Cover EVERY requirement in APPROVED UNDERSTANDING that belongs to this file/batch. Do NOT assume another file will handle edits belonging to these items.
+            - Never rewrite an entire large existing function just to add a call or a few lines; use INSERT_BEFORE, INSERT_AFTER, or a narrow MODIFY on the exact lines that change.
+            - For INSERT_BEFORE and INSERT_AFTER, LINES MUST be the single exact anchor line (e.g., LINES: 685-685).
+            - Never abbreviate lists of controls, fields, or calls with "etc." or "...". Name every single item explicitly.
+            - If you need exact lines from ONE target before deciding, output ONLY one of:
+              1. INSPECT_REASON: <what anchor/section you need>
+                 STAGE_ACTION: INSPECT_OUTLINE <File.cs>:<start>-<end>
+              2. INSPECT_REASON: <exact question you need answered>
+                 STAGE_ACTION: INSPECT_LINES <File.cs>:<start>-<end>
+              3. INSPECT_REASON: <exact question you need answered>
+                 STAGE_ACTION: INSPECT_SUMMARY <File.cs>
+            When ready, output strictly in this format:
+            THOUGHT: <concise reasoning covering all relevant requirements for this file>
+            STAGE_ACTION: FINAL_OUTPUT
+            FILE_NEEDED: <YES | NO>
+            EXACT_NAMES: <comma-separated exact new/modified/referenced symbols for this file, or NONE>
+            FILE_SUMMARY: <concise architectural summary and constraints for this file's changes>
+            FILE_STEPS:
+            - ACTION: <MODIFY|INSERT_BEFORE|INSERT_AFTER|CREATE_FILE> | FILE: <File.cs> | TARGET: <ExactMethodOrAnchor> | LINES: <start>-<end> | GOAL: <complete explicit edit description for LINES>
+            (Write NONE under FILE_STEPS if FILE_NEEDED is NO)
+            """;
+    }
+
+    private String buildFilePlanBaseHeader(
+            String fullUnderstanding,
+            String fileName,
+            String compactIndex,
+            String inheritedExactNames) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("=== APPROVED UNDERSTANDING ===\n").append(fullUnderstanding).append("\n\n");
+        sb.append("=== CURRENT TARGET FILE ===\n").append(fileName).append("\n\n");
+        if (compactIndex != null && !compactIndex.isBlank()) {
+            sb.append("=== ALL RELEVANT ITEMS ACROSS WORKSPACE (REFERENCE INDEX) ===\n")
+              .append(compactIndex).append("\n\n");
+        }
+        if (inheritedExactNames != null && !inheritedExactNames.isBlank()) {
+            sb.append("=== ALREADY DEFINED EXACT_NAMES FROM OTHER FILES (MUST MATCH EXACTLY) ===\n")
+              .append(inheritedExactNames).append("\n\n");
+        }
+        return sb.toString().trim();
+    }
+
+    private String buildCompactManifestIndex(List<RelevantItem> items) {
+        StringBuilder sb = new StringBuilder();
+        for (RelevantItem it : items) {
+            sb.append(String.format("- FILE: %s | TYPE: %s | NAME: %s | LINES: %d-%d%n",
+                    it.file(), it.type(), it.name(), it.startLine(), it.endLine()));
+        }
+        return sb.toString().trim();
+    }
+
+    private FilePlanPart mergeTwoFilePlanParts(String label, String fileName, FilePlanPart a, FilePlanPart b) {
+        if (a == null) return b;
+        if (b == null) return a;
+        String names = combineCsvNames(a.exactNames(), b.exactNames());
+        String summary = (a.summary() + " " + b.summary()).trim();
+        String steps = (a.rawSteps().trim() + "\n" + b.rawSteps().trim()).trim();
+        return new FilePlanPart(label, fileName, names, summary, steps);
+    }
+
+    private String cumulateFilePlansWithRecovery(
+            PromptLedger ledger,
+            String fullUnderstanding,
+            String compactIndex,
+            List<FilePlanPart> filePlans,
+            String inheritedExactNames,
+            int depth) {
+        StringBuilder partsBlock = new StringBuilder();
+        for (int i = 0; i < filePlans.size(); i++) {
+            FilePlanPart fp = filePlans.get(i);
+            partsBlock.append("--- PART ").append(i + 1).append(": ").append(fp.label()).append(" ---\n");
+            if (!fp.exactNames().isBlank() && !fp.exactNames().equalsIgnoreCase("NONE")) {
+                partsBlock.append("EXACT_NAMES: ").append(fp.exactNames()).append("\n");
+            }
+            if (!fp.summary().isBlank()) {
+                partsBlock.append("FILE_SUMMARY: ").append(fp.summary()).append("\n");
+            }
+            partsBlock.append("FILE_STEPS:\n").append(fp.rawSteps()).append("\n\n");
+        }
+
+        String sysPrompt = """
+            Cumulate all per-file plans into ONE coherent, conflict-free modification plan that completely satisfies APPROVED UNDERSTANDING.
+            - Align all cross-file identifiers so every step matches EXACT_NAMES character-for-character.
+            - Add any missing wiring or CREATE_FILE step required by APPROVED UNDERSTANDING using the workspace reference index.
+            - Remove duplicate steps and fold all constraints/acceptance criteria into GENERAL_PLAN.
+            - NEVER abbreviate lists of controls, fields, or calls with "etc." or "...".
+            Output strictly in this format:
+            THOUGHT: <cross-file consistency audit>
+            STAGE_ACTION: FINAL_OUTPUT
+            GENERAL_PLAN:
+            EXACT_NAMES: <comma-separated list of every exact new/modified field, control, and method name>
+            SUMMARY: <concise architectural goal, cross-file wiring rules, and strict constraints/acceptance criteria>
+            TARGETS_TO_MODIFY:
+            - ACTION: <MODIFY|INSERT_BEFORE|INSERT_AFTER|CREATE_FILE> | FILE: <File.cs> | TARGET: <ExactMethodOrAnchor> | LINES: <start>-<end> | GOAL: <complete, explicit description strictly for LINES using EXACT_NAMES>
+            """;
+
+        StringBuilder userPrompt = new StringBuilder();
+        userPrompt.append("=== APPROVED UNDERSTANDING ===\n").append(fullUnderstanding).append("\n\n");
+        if (compactIndex != null && !compactIndex.isBlank()) {
+            userPrompt.append("=== WORKSPACE RELEVANT ITEMS INDEX ===\n").append(compactIndex).append("\n\n");
+        }
+        if (inheritedExactNames != null && !inheritedExactNames.isBlank()) {
+            userPrompt.append("=== ALREADY DEFINED EXACT_NAMES ===\n").append(inheritedExactNames).append("\n\n");
+        }
+        userPrompt.append("=== PER-FILE PLANS TO CUMULATE ===\n").append(partsBlock.toString().trim());
+
+        try {
+            return llamaClient.chatCompletion(sysPrompt, userPrompt.toString());
+        } catch (LlamaClient.ContextLimitExceededException cle) {
+            if (depth >= limits.getMaxContextSplitDepth() || filePlans.size() < 2) {
+                throw cle;
+            }
+            int mid = filePlans.size() / 2;
+            String leftMerged = cumulateFilePlansWithRecovery(
+                    ledger, fullUnderstanding, compactIndex, filePlans.subList(0, mid), inheritedExactNames, depth + 1);
+            String leftExact = extractField(extractBetween(leftMerged, "GENERAL_PLAN:", "TARGETS_TO_MODIFY:"), "EXACT_NAMES:");
+            String rightMerged = cumulateFilePlansWithRecovery(
+                    ledger, fullUnderstanding, compactIndex, filePlans.subList(mid, filePlans.size()),
+                    combineCsvNames(inheritedExactNames, leftExact), depth + 1);
+            return reconcileTwoCumulatedPlans(ledger, leftMerged, rightMerged, depth + 1);
+        }
+    }
+
+    private String checkAndRepairUnderstandingCoverageOnce(
+            String fullUnderstanding,
+            String relevantItemsManifest,
+            String candidatePlanResponse) {
+        if (fullUnderstanding == null || fullUnderstanding.isBlank() || candidatePlanResponse == null || candidatePlanResponse.isBlank()) {
+            return candidatePlanResponse;
+        }
+
+        System.out.println("[Plan] Running quick coverage check against full Approved Understanding...");
+
+        String checkSysPrompt = """
+            Perform a quick, high-level completeness check of the PROPOSED PLAN against APPROVED UNDERSTANDING.
+            Rules:
+            - Output COVERAGE_OK: NO ONLY if a concrete requirement, target file, or explicit constraint in APPROVED UNDERSTANDING is COMPLETELY MISSING or CONTRADICTED by GENERAL_PLAN + TARGETS_TO_MODIFY.
+            - Do NOT nitpick wording, code-level implementation details belonging to Stage 4, or minor phrasing differences.
+            Output strictly in this format:
+            COVERAGE_OK: <YES | NO>
+            MISSING_REQUIREMENTS: <NONE, or concise bullet list of concretely missing requirements only>
+            """;
+
+        String checkUserPrompt = "=== APPROVED UNDERSTANDING ===\n" + fullUnderstanding
+                + "\n\n=== PROPOSED PLAN ===\n" + candidatePlanResponse;
+
+        try {
+            String checkResp = llamaClient.chatCompletionNoThink(checkSysPrompt, checkUserPrompt, limits.getMaxTokens());
+            String ok = extractField(checkResp, "COVERAGE_OK:").toUpperCase(Locale.ROOT);
+            if (ok.contains("YES") && !ok.contains("NO")) {
+                System.out.println("  -> [Coverage Check] All requirements covered.");
+                return candidatePlanResponse;
+            }
+
+            String missing = extractBlockAfter(checkResp, "MISSING_REQUIREMENTS:");
+            if (missing.isBlank() || missing.equalsIgnoreCase("NONE")) {
+                return candidatePlanResponse;
+            }
+
+            System.out.println("  -> [Coverage Check] Found missing requirement(s); running 1 automatic repair pass...");
+            String repairSysPrompt = """
+                Update the PROPOSED PLAN to incorporate ONLY the MISSING_REQUIREMENTS listed below while keeping all existing valid steps and EXACT_NAMES intact.
+                Output strictly in this format:
+                THOUGHT: <concise additions>
+                STAGE_ACTION: FINAL_OUTPUT
+                GENERAL_PLAN:
+                EXACT_NAMES: <comma-separated exact names>
+                SUMMARY: <architectural goal and constraints>
+                TARGETS_TO_MODIFY:
+                - ACTION: <MODIFY|INSERT_BEFORE|INSERT_AFTER|CREATE_FILE> | FILE: <File.cs> | TARGET: <ExactMethodOrAnchor> | LINES: <start>-<end> | GOAL: <complete explicit description>
+                """;
+
+            String repairUserPrompt = "=== APPROVED UNDERSTANDING ===\n" + fullUnderstanding
+                    + "\n\n=== RELEVANT ITEMS ===\n" + relevantItemsManifest
+                    + "\n\n=== CURRENT PROPOSED PLAN ===\n" + candidatePlanResponse
+                    + "\n\n=== MISSING REQUIREMENTS TO ADD ===\n" + missing;
+
+            String repaired = llamaClient.chatCompletion(repairSysPrompt, repairUserPrompt);
+            return repaired.contains("TARGETS_TO_MODIFY:") ? repaired : candidatePlanResponse;
+        } catch (LlamaClient.ContextLimitExceededException cle) {
+            System.out.println("  -> [Coverage Check] Skipped automatic repair due to context limit; presenting current plan for your review.");
+            return candidatePlanResponse;
+        }
+    }
+
+    private String reconcileTwoCumulatedPlans(PromptLedger ledger, String leftPlan, String rightPlan, int depth) {
+        String leftGeneral = extractBetween(leftPlan, "GENERAL_PLAN:", "TARGETS_TO_MODIFY:");
+        String rightGeneral = extractBetween(rightPlan, "GENERAL_PLAN:", "TARGETS_TO_MODIFY:");
+        String leftTargets = extractBlockAfter(leftPlan, "TARGETS_TO_MODIFY:");
+        String rightTargets = extractBlockAfter(rightPlan, "TARGETS_TO_MODIFY:");
+
+        String mergedNames = combineCsvNames(extractField(leftGeneral, "EXACT_NAMES:"), extractField(rightGeneral, "EXACT_NAMES:"));
+        String mergedSummary = (extractBlockAfter(leftGeneral, "SUMMARY:") + "\n" + extractBlockAfter(rightGeneral, "SUMMARY:")).trim();
+        String mergedTargets = (leftTargets.trim() + "\n" + rightTargets.trim()).trim();
+
+        String sysPrompt = """
+            Reconcile two partial plans into one unified plan.
+            Ensure every identifier in TARGETS_TO_MODIFY matches EXACT_NAMES character-for-character across both parts and no planned step is dropped.
+            Output strictly in this format:
+            THOUGHT: <reconciliation check>
+            STAGE_ACTION: FINAL_OUTPUT
+            GENERAL_PLAN:
+            EXACT_NAMES: <unified comma-separated exact names>
+            SUMMARY: <unified architectural goal, cross-file rules, and constraints>
+            TARGETS_TO_MODIFY:
+            <all unified '- ACTION: ...' lines>
+            """;
+
+        String userPrompt = "=== PART 1 ===\nGENERAL_PLAN:\n" + leftGeneral + "\nTARGETS_TO_MODIFY:\n" + leftTargets
+                + "\n\n=== PART 2 ===\nGENERAL_PLAN:\n" + rightGeneral + "\nTARGETS_TO_MODIFY:\n" + rightTargets;
+
+        try {
+            return llamaClient.chatCompletion(sysPrompt, userPrompt);
+        } catch (LlamaClient.ContextLimitExceededException cle) {
+            return "THOUGHT: Merged partitioned cumulation plans preserving all targets.\n"
+                    + "STAGE_ACTION: FINAL_OUTPUT\n"
+                    + "GENERAL_PLAN:\n"
+                    + "EXACT_NAMES: " + mergedNames + "\n"
+                    + "SUMMARY: " + (mergedSummary.isBlank() ? (leftGeneral + "\n" + rightGeneral).trim() : mergedSummary) + "\n"
+                    + "TARGETS_TO_MODIFY:\n"
+                    + mergedTargets;
+        }
+    }
+
+    private String validateAndRepairCumulatedPlan(
+            PromptLedger ledger,
+            String relevantItemsManifest,
+            String candidateResponse,
+            List<InspectedSpan> inspectedSpans) throws IOException {
+
+        String currentResponse = candidateResponse;
+        int validationRetries = 0;
+
+        while (true) {
+            String rawTargets = extractBlockAfter(currentResponse, "TARGETS_TO_MODIFY:");
+            List<DiffAndPatchManager.PlanStep> parsedSteps = parseTargetManifest(rawTargets);
+            String structuralError = validatePlanStepsAgainstFiles(parsedSteps, relevantItemsManifest, inspectedSpans);
+            if (structuralError.isBlank()) {
+                return currentResponse;
+            }
+
+            if (validationRetries >= limits.getMaxPlanValidationRetries()) {
+                int extra = interaction.awaitLimitIncreaseGate("Plan Validation Retries", limits.getMaxPlanValidationRetries());
+                if (extra > 0) {
+                    limits.setMaxPlanValidationRetries(limits.getMaxPlanValidationRetries() + extra);
+                    persistLimitsQuietly();
+                } else {
+                    return currentResponse;
+                }
+            }
+            validationRetries++;
+            System.out.printf("  [Plan Structure Validation] Repairing cumulated plan (retry %d)...%n", validationRetries);
+
+            String repairSysPrompt = """
+                Fix ONLY the structural validation errors in the plan below while keeping all valid steps and EXACT_NAMES intact.
+                Output strictly in this format:
+                THOUGHT: <concise fix>
+                STAGE_ACTION: FINAL_OUTPUT
+                GENERAL_PLAN:
+                EXACT_NAMES: <comma-separated exact names>
+                SUMMARY: <architectural goal and constraints>
+                TARGETS_TO_MODIFY:
+                - ACTION: <MODIFY|INSERT_BEFORE|INSERT_AFTER|CREATE_FILE> | FILE: <File.cs> | TARGET: <ExactMethodOrAnchor> | LINES: <start>-<end> | GOAL: <complete explicit description>
+                """;
+            String repairUserPrompt = "=== CURRENT PLAN ===\n" + currentResponse
+                    + "\n\n=== STRUCTURAL VALIDATION ERRORS TO FIX ===\n" + structuralError;
+
+            try {
+                currentResponse = llamaClient.chatCompletion(repairSysPrompt, repairUserPrompt);
+            } catch (LlamaClient.ContextLimitExceededException cle) {
+                return executePlanWithContextRecovery(ledger, relevantItemsManifest, currentResponse, "", 1);
+            }
+        }
     }
 
     private String executePlanWithContextRecovery(
@@ -136,7 +838,9 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         List<String> partitions = partitionManifestByFileOrHalf(relevantItemsManifest);
         if (partitions.size() < 2) {
             if (contextLatestPlan != null && !contextLatestPlan.isBlank()) {
-                return executeSinglePlanLoop(ledger, relevantItemsManifest, "", inheritedExactNames);
+                String condensedLatest = llamaClient.summarizeInternalContext(
+                        "LATEST PLAN", contextLatestPlan, limits.getMaxContextSplitDepth());
+                return executeSinglePlanLoop(ledger, relevantItemsManifest, condensedLatest, inheritedExactNames);
             }
             throw new LlamaClient.ContextLimitExceededException("Stage 3 relevant items cannot be partitioned further.");
         }
@@ -150,18 +854,19 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                 if (!n.trim().isEmpty()) combinedExactNames.add(n.trim());
             }
         }
-        StringBuilder combinedSummaries = new StringBuilder();
-        StringBuilder combinedTargets = new StringBuilder();
+        Set<String> combinedSummaries = new LinkedHashSet<>();
+        Set<String> combinedTargets = new LinkedHashSet<>();
 
         for (int p = 0; p < partitions.size(); p++) {
             System.out.printf("  [Stage 3 Split Recovery] Generating sub-plan for partition %d/%d...%n",
                     p + 1, partitions.size());
             String contractSoFar = String.join(", ", combinedExactNames);
+            String partitionLatestPlan = filterLatestPlanForPartition(contextLatestPlan, partitions.get(p));
             String subResponse;
             try {
-                subResponse = executeSinglePlanLoop(ledger, partitions.get(p), contextLatestPlan, contractSoFar);
+                subResponse = executeSinglePlanLoop(ledger, partitions.get(p), partitionLatestPlan, contractSoFar);
             } catch (LlamaClient.ContextLimitExceededException cle) {
-                subResponse = executePartitionedPlan(ledger, partitions.get(p), contextLatestPlan, contractSoFar, depth + 1);
+                subResponse = executePartitionedPlan(ledger, partitions.get(p), partitionLatestPlan, contractSoFar, depth + 1);
             }
 
             String subGeneral = extractBetween(subResponse, "GENERAL_PLAN:", "TARGETS_TO_MODIFY:");
@@ -176,14 +881,17 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             }
             String subSummary = extractBlockAfter(subGeneral, "SUMMARY:");
             if (!subSummary.isBlank()) {
-                combinedSummaries.append(subSummary.trim()).append("\n");
+                combinedSummaries.add(subSummary.trim());
             } else if (!subGeneral.isBlank()) {
-                combinedSummaries.append(subGeneral.trim()).append("\n");
+                combinedSummaries.add(subGeneral.trim());
             }
 
             String subTargets = extractBlockAfter(subResponse, "TARGETS_TO_MODIFY:");
             if (!subTargets.isBlank()) {
-                combinedTargets.append(subTargets.trim()).append("\n");
+                for (String line : subTargets.split("\\r?\\n")) {
+                    String t = line.trim();
+                    if (!t.isEmpty()) combinedTargets.add(t);
+                }
             }
         }
 
@@ -191,9 +899,36 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                 + "STAGE_ACTION: FINAL_OUTPUT\n"
                 + "GENERAL_PLAN:\n"
                 + "EXACT_NAMES: " + String.join(", ", combinedExactNames) + "\n"
-                + "SUMMARY: " + combinedSummaries.toString().trim() + "\n"
+                + "SUMMARY: " + String.join("\n", combinedSummaries) + "\n"
                 + "TARGETS_TO_MODIFY:\n"
-                + combinedTargets.toString().trim();
+                + String.join("\n", combinedTargets);
+    }
+
+    private String filterLatestPlanForPartition(String latestPlan, String partitionManifest) {
+        if (latestPlan == null || latestPlan.isBlank()) return "";
+        Set<String> partitionFiles = new HashSet<>();
+        Matcher fm = Pattern.compile("(?i)FILE:\\s*([^|]+)").matcher(partitionManifest == null ? "" : partitionManifest);
+        while (fm.find()) {
+            partitionFiles.add(ensureCsExtension(fm.group(1).trim()).toLowerCase(Locale.ROOT));
+        }
+        if (partitionFiles.isEmpty()) return latestPlan;
+
+        String general = extractBetween(latestPlan, "GENERAL_PLAN:", "TARGETS_TO_MODIFY:");
+        String targets = extractBlockAfter(latestPlan, "TARGETS_TO_MODIFY:");
+        StringBuilder keptTargets = new StringBuilder();
+        Pattern targetFilePat = Pattern.compile("(?i)FILE:\\s*([^|]+)");
+        for (String line : targets.split("\\r?\\n")) {
+            String trimmed = line.trim();
+            Matcher tm = targetFilePat.matcher(trimmed);
+            if (tm.find()) {
+                String f = ensureCsExtension(tm.group(1).trim()).toLowerCase(Locale.ROOT);
+                if (partitionFiles.contains(f)) {
+                    keptTargets.append(trimmed).append("\n");
+                }
+            }
+        }
+        return "GENERAL_PLAN:\n" + general + "\n\nTARGETS_TO_MODIFY:\n"
+                + (keptTargets.isEmpty() ? "(None for this partition)" : keptTargets.toString().trim());
     }
 
     private List<String> partitionManifestByFileOrHalf(String manifest) {
@@ -239,7 +974,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             String contextLatestPlan,
             String inheritedExactNames) throws IOException {
 
-        String approvedUnderstanding = ledger.getApprovedUnderstanding();
+        String planUnderstanding = ledger.getPlanUnderstandingSlice();
         String planGuidance = ledger.getLatestPlanGuidance();
         String basePlanContext = ledger.buildPlanContext(relevantItemsManifest, contextLatestPlan, planGuidance);
         if (inheritedExactNames != null && !inheritedExactNames.isBlank()) {
@@ -248,15 +983,16 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         }
 
         String planSysPrompt = """
-            Formulate a concrete, atomic modification plan to satisfy APPROVED UNDERSTANDING.
+            Formulate or update a concrete, atomic modification plan to satisfy APPROVED UNDERSTANDING.
             - DO NOT write full C# code implementations.
-            - NEVER target .summary files or SummarizedCS files; only target .cs source files.
+            - NEVER target .summary files or SummarizedCS files; always use the exact full `.cs` filename including multi-dot suffixes (e.g., `ClassName.Designer.cs` vs `ClassName.cs`, never shorten to `ClassName`).
             - Split work into small, independent steps where each step edits ONE narrow target or inserts at ONE exact anchor line.
             - Every step's GOAL must be self-contained and explicitly state exact field names, method signatures, and values from GENERAL_PLAN so Execute needs no other context.
             - Never rewrite an entire existing function just to add a call or a few lines inside it; inspect the function's internal structure first and use INSERT_BEFORE, INSERT_AFTER, or a narrow MODIFY on the exact lines that change.
             - For INSERT_BEFORE and INSERT_AFTER, LINES MUST be the single exact anchor line (e.g., LINES: 685-685).
             - For MODIFY, LINES MUST strictly lie inside the actual lines of TARGET.
             - If GUIDANCE FOR LATEST PLAN is present, it is MANDATORY and OVERRIDES any conflicting detail in LATEST PLAN or APPROVED UNDERSTANDING.
+            - Fold ALL constraints and acceptance criteria from CONSTRAINTS_AND_ACCEPTANCE into GENERAL_PLAN.
             - Before finalizing, inspect ONE target at a time if you do not yet know exact internal line numbers:
               1. To map the internal sections and anchor lines of a large function/range, output ONLY:
                  INSPECT_REASON: <what anchor or section you need to locate>
@@ -271,18 +1007,14 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             - Every step in TARGETS_TO_MODIFY MUST use the exact spelling of field names, variable names, and method signatures defined under EXACT_NAMES in GENERAL_PLAN.
             When ready to output the final plan, output strictly in this format:
             THOUGHT: <internal reasoning>
-            STAGE_ACTION: <CONTINUE_THINKING | FINAL_OUTPUT>
+            STAGE_ACTION: FINAL_OUTPUT
             GUIDANCE_APPLIED: <exact mapping of how GUIDANCE FOR LATEST PLAN is implemented in TARGETS_TO_MODIFY, or NONE if no guidance was given>
             GENERAL_PLAN:
             EXACT_NAMES: <comma-separated list of every exact new/modified field, control, and method name>
-            SUMMARY: <concise architectural goal and cross-file rules>
+            SUMMARY: <concise architectural goal, cross-file rules, and constraints>
             TARGETS_TO_MODIFY:
             - ACTION: <MODIFY|INSERT_BEFORE|INSERT_AFTER|CREATE_FILE> | FILE: <File.cs> | TARGET: <ExactMethodOrAnchor> | LINES: <start>-<end> | GOAL: <complete, explicit list of every line/item to add or change strictly for LINES using EXACT_NAMES>
             """;
-
-        Pattern inspectOutlinePattern = Pattern.compile("(?m)^(?:STAGE_ACTION:\\s*)?INSPECT_OUTLINE\\s+([^:\\s]+):(\\d+)-(\\d+)");
-        Pattern inspectLinesPattern = Pattern.compile("(?m)^(?:STAGE_ACTION:\\s*)?INSPECT_LINES\\s+([^:\\s]+):(\\d+)-(\\d+)");
-        Pattern inspectSummaryPattern = Pattern.compile("(?m)^(?:STAGE_ACTION:\\s*)?INSPECT_SUMMARY\\s+([^\\s]+)");
 
         List<String> inspectionNotes = new ArrayList<>();
         Set<String> alreadyInspected = new HashSet<>();
@@ -303,7 +1035,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             }
             inspectionCount++;
 
-            String notesBlock = formatOrSummarizeInspectionNotes(inspectionNotes, false);
+            String notesBlock = formatInspectionNotesIfNeeded(planSysPrompt, basePlanContext, inspectionNotes, false);
             StringBuilder currentContext = new StringBuilder(basePlanContext);
             if (!notesBlock.isBlank()) {
                 currentContext.append("\n\n=== EXTRACTED INSPECTION NOTES ===\n").append(notesBlock);
@@ -311,18 +1043,18 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
 
             String response;
             try {
-                response = thinkLoop.executeLoop(planSysPrompt, currentContext.toString(), limits.getMaxThinkSteps());
+                response = llamaClient.chatCompletion(planSysPrompt, currentContext.toString());
             } catch (LlamaClient.ContextLimitExceededException cle) {
                 if (!inspectionNotes.isEmpty()) {
-                    String condensed = formatOrSummarizeInspectionNotes(inspectionNotes, true);
+                    String condensed = formatInspectionNotesIfNeeded(planSysPrompt, basePlanContext, inspectionNotes, true);
                     String retryCtx = basePlanContext + "\n\n=== EXTRACTED INSPECTION NOTES ===\n" + condensed;
-                    response = thinkLoop.executeLoop(planSysPrompt, retryCtx, limits.getMaxThinkSteps());
+                    response = llamaClient.chatCompletion(planSysPrompt, retryCtx);
                 } else {
                     throw cle;
                 }
             }
 
-            Matcher outlineMatch = inspectOutlinePattern.matcher(response);
+            Matcher outlineMatch = INSPECT_OUTLINE_PATTERN.matcher(response);
             if (outlineMatch.find()) {
                 String fileName = ensureCsExtension(outlineMatch.group(1).trim());
                 int s = Integer.parseInt(outlineMatch.group(2));
@@ -330,21 +1062,21 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                 int start = Math.min(s, e);
                 int end = Math.max(s, e);
                 String key = "OUTLINE:" + fileName + ":" + start + "-" + end;
-                String reason = extractField(response, "INSPECT_REASON:");
 
                 if (!alreadyInspected.add(key)) {
                     inspectionNotes.add("[" + fileName + ":" + start + "-" + end + "] Outline already inspected. Proceed with final plan.");
                     continue;
                 }
 
-                String outline = inspectRangeOutlineInChunks(
-                        approvedUnderstanding, relevantItemsManifest, planGuidance, fileName, start, end, reason);
+                Path filePath = workspaceDir.resolve(fileName);
+                String outline = buildDeterministicOutline(filePath, start, end);
                 inspectedSpans.add(new InspectedSpan(fileName, start, end));
                 inspectionNotes.add("=== OUTLINE (" + fileName + ":" + start + "-" + end + ") ===\n" + outline);
+                inspectionCount--;
                 continue;
             }
 
-            Matcher lineMatch = inspectLinesPattern.matcher(response);
+            Matcher lineMatch = INSPECT_LINES_PATTERN.matcher(response);
             if (lineMatch.find()) {
                 String fileName = ensureCsExtension(lineMatch.group(1).trim());
                 int s = Integer.parseInt(lineMatch.group(2));
@@ -360,13 +1092,13 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                 }
 
                 String finding = inspectSingleSnippet(
-                        approvedUnderstanding, relevantItemsManifest, planGuidance, fileName, start, end, reason);
+                        planUnderstanding, relevantItemsManifest, planGuidance, fileName, start, end, reason);
                 inspectedSpans.add(new InspectedSpan(fileName, start, end));
                 inspectionNotes.add("=== FINDING (" + fileName + ":" + start + "-" + end + ") ===\n" + finding);
                 continue;
             }
 
-            Matcher sumMatch = inspectSummaryPattern.matcher(response);
+            Matcher sumMatch = INSPECT_SUMMARY_PATTERN.matcher(response);
             if (sumMatch.find()) {
                 String fileName = ensureCsExtension(sumMatch.group(1).trim());
                 String key = "SUMMARY:" + fileName;
@@ -378,7 +1110,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                 }
 
                 String finding = inspectSingleSummary(
-                        approvedUnderstanding, relevantItemsManifest, planGuidance, fileName, reason);
+                        planUnderstanding, relevantItemsManifest, planGuidance, fileName, reason);
                 inspectionNotes.add("=== SUMMARY FINDING (" + fileName + ") ===\n" + finding);
                 continue;
             }
@@ -404,7 +1136,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             }
 
             if (planGuidance != null && !planGuidance.isBlank()) {
-                String missingGuidance = verifyPlanAppliesGuidance(planGuidance, rawTargets);
+                String missingGuidance = verifyPlanAppliesGuidanceWithRecovery(planGuidance, rawTargets, 0);
                 if (!missingGuidance.isBlank()) {
                     if (validationRetries >= limits.getMaxPlanValidationRetries()) {
                         int extra = interaction.awaitLimitIncreaseGate("Plan Guidance Validation Retries", limits.getMaxPlanValidationRetries());
@@ -428,35 +1160,168 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         }
 
         StringBuilder forcedContext = new StringBuilder(basePlanContext);
-        String notesBlock = formatOrSummarizeInspectionNotes(inspectionNotes, false);
+        String notesBlock = formatInspectionNotesIfNeeded(planSysPrompt, basePlanContext, inspectionNotes, false);
         if (!notesBlock.isBlank()) {
             forcedContext.append("\n\n=== EXTRACTED INSPECTION NOTES ===\n").append(notesBlock);
         }
         forcedContext.append("\n\n[SYSTEM: Do NOT request further inspections. Output STAGE_ACTION: FINAL_OUTPUT with GENERAL_PLAN and TARGETS_TO_MODIFY now.]");
-        return thinkLoop.executeLoop(planSysPrompt, forcedContext.toString(), 1);
+        try {
+            return llamaClient.chatCompletion(planSysPrompt, forcedContext.toString());
+        } catch (LlamaClient.ContextLimitExceededException cle) {
+            if (!inspectionNotes.isEmpty()) {
+                String condensed = formatInspectionNotesIfNeeded(planSysPrompt, basePlanContext, inspectionNotes, true);
+                String retryForced = basePlanContext
+                        + "\n\n=== EXTRACTED INSPECTION NOTES ===\n" + condensed
+                        + "\n\n[SYSTEM: Do NOT request further inspections. Output STAGE_ACTION: FINAL_OUTPUT with GENERAL_PLAN and TARGETS_TO_MODIFY now.]";
+                return llamaClient.chatCompletion(planSysPrompt, retryForced);
+            }
+            throw cle;
+        }
     }
 
-    private String formatOrSummarizeInspectionNotes(List<String> inspectionNotes, boolean force) {
+    private String formatInspectionNotesIfNeeded(
+            String sysPrompt,
+            String basePrompt,
+            List<String> inspectionNotes,
+            boolean force) {
         if (inspectionNotes.isEmpty()) return "";
         String combined = String.join("\n\n", inspectionNotes);
         int maxNotesChars = limits.getMaxInspectionNotesChars();
-        if (!force && combined.length() <= maxNotesChars) {
+        String fullCandidate = basePrompt + "\n\n=== EXTRACTED INSPECTION NOTES ===\n" + combined;
+
+        if (!force && (combined.length() <= maxNotesChars || !llamaClient.wouldExceedContextBudget(sysPrompt, fullCandidate))) {
             return combined;
         }
-        System.out.println("  [Plan Inspector] Condensing accumulated inspection notes to respect max limit ("
-                + maxNotesChars + " chars)...");
-        String condensed = llamaClient.summarizeInternalContext("EXTRACTED INSPECTION NOTES", combined);
+        System.out.println("  [Plan Inspector] Condensing accumulated inspection notes to fit context budget ("
+                + maxNotesChars + " chars threshold)...");
+        String condensed = llamaClient.summarizeInternalContext(
+                "EXTRACTED INSPECTION NOTES", combined, limits.getMaxContextSplitDepth());
         inspectionNotes.clear();
         inspectionNotes.add(condensed);
         return condensed;
     }
 
-    /**
-     * Splits [startLine..endLine] into chunks <= maxLines.
-     * Uses both CsStructuralParser spans and a fast bracket check so that if a slice limit
-     * lands inside a function, the entire function is removed from the current chunk and
-     * placed intact in the next chunk.
-     */
+    private String buildDeterministicOutline(Path filePath, int startLine, int endLine) throws IOException {
+        if (filePath == null || !Files.exists(filePath)) {
+            return "File not found: " + (filePath == null ? "null" : filePath.getFileName());
+        }
+        List<String> allLines = Files.readAllLines(filePath);
+        if (allLines.isEmpty()) {
+            return "File is empty.";
+        }
+        int boundedStart = Math.max(1, Math.min(startLine, allLines.size()));
+        int boundedEnd = Math.min(allLines.size(), Math.max(startLine, endLine));
+        System.out.printf("  [Plan Inspector] Deterministic outline for %s:%d-%d (0 LLM calls)...%n",
+                filePath.getFileName(), boundedStart, boundedEnd);
+
+        List<String> landmarks = new ArrayList<>();
+        try {
+            CsStructuralParser.ParsedFile parsed = CsStructuralParser.parse(filePath);
+            for (CsStructuralParser.ParsedEnum e : parsed.topEnums()) {
+                if (e.endLine() >= boundedStart && e.startLine() <= boundedEnd) {
+                    landmarks.add(String.format("- [Lines %d-%d] enum %s", e.startLine(), e.endLine(), e.name()));
+                }
+            }
+            for (CsStructuralParser.ParsedClass cls : parsed.classes()) {
+                collectOutlineStructures(cls, boundedStart, boundedEnd, landmarks, "");
+            }
+        } catch (Exception ignored) {
+        }
+
+        int headEnd = Math.min(boundedEnd, boundedStart + 2);
+        for (int ln = boundedStart; ln <= headEnd; ln++) {
+            String t = allLines.get(ln - 1).trim();
+            if (!t.isEmpty()) {
+                landmarks.add(String.format("- Line %d (start): %s", ln, truncateLine(t, 120)));
+            }
+        }
+
+        Pattern controlInitPat = Pattern.compile("\\bthis\\.[A-Za-z_][A-Za-z0-9_]*\\s*=\\s*new\\s+");
+        for (int ln = boundedStart; ln <= boundedEnd; ln++) {
+            String raw = allLines.get(ln - 1);
+            String trimmed = raw.trim();
+            if (trimmed.isEmpty()) continue;
+
+            boolean match = trimmed.startsWith("#region")
+                    || trimmed.startsWith("#endregion")
+                    || trimmed.contains("SuspendLayout(")
+                    || trimmed.contains("ResumeLayout(")
+                    || trimmed.contains("PerformLayout(")
+                    || trimmed.contains("Controls.Add(")
+                    || trimmed.contains("Controls.AddRange(")
+                    || trimmed.contains("BeginInit(")
+                    || trimmed.contains("EndInit(")
+                    || trimmed.contains("InitializeComponent(")
+                    || trimmed.contains("Dispose(")
+                    || trimmed.contains(" += ")
+                    || trimmed.contains(" -= ")
+                    || controlInitPat.matcher(trimmed).find();
+
+            if (match) {
+                landmarks.add(String.format("- Line %d: %s", ln, truncateLine(trimmed, 120)));
+            }
+        }
+
+        int tailStart = Math.max(headEnd + 1, boundedEnd - 2);
+        for (int ln = tailStart; ln <= boundedEnd; ln++) {
+            String t = allLines.get(ln - 1).trim();
+            if (!t.isEmpty()) {
+                landmarks.add(String.format("- Line %d (end): %s", ln, truncateLine(t, 120)));
+            }
+        }
+
+        LinkedHashSet<String> unique = new LinkedHashSet<>(landmarks);
+        List<String> finalList = new ArrayList<>(unique);
+        if (finalList.size() > MAX_OUTLINE_LANDMARKS) {
+            List<String> sampled = new ArrayList<>(MAX_OUTLINE_LANDMARKS + 2);
+            int half = MAX_OUTLINE_LANDMARKS / 2;
+            sampled.addAll(finalList.subList(0, half));
+            sampled.add(String.format("- ... (%d intermediate landmarks omitted; use INSPECT_LINES on narrower range) ...",
+                    finalList.size() - MAX_OUTLINE_LANDMARKS));
+            sampled.addAll(finalList.subList(finalList.size() - half, finalList.size()));
+            finalList = sampled;
+        }
+
+        return finalList.isEmpty()
+                ? "No structural landmarks found in lines " + boundedStart + "-" + boundedEnd + "."
+                : String.join("\n", finalList);
+    }
+
+    private void collectOutlineStructures(
+            CsStructuralParser.ParsedClass cls,
+            int rangeStart,
+            int rangeEnd,
+            List<String> out,
+            String indent) {
+        if (cls.endLine() < rangeStart || cls.startLine() > rangeEnd) return;
+        out.add(String.format("- %s[Lines %d-%d] %s %s", indent, cls.startLine(), cls.endLine(), cls.type(), cls.name()));
+        for (CsStructuralParser.ParsedVariable v : cls.variables()) {
+            if (v.line() >= rangeStart && v.line() <= rangeEnd) {
+                out.add(String.format("- %s  [Line %d] %s %s", indent, v.line(), v.type(), truncateLine(v.name(), 60)));
+            }
+        }
+        for (CsStructuralParser.ParsedEnum e : cls.enums()) {
+            if (e.endLine() >= rangeStart && e.startLine() <= rangeEnd) {
+                out.add(String.format("- %s  [Lines %d-%d] enum %s", indent, e.startLine(), e.endLine(), e.name()));
+            }
+        }
+        for (CsStructuralParser.ParsedFunction fn : cls.functions()) {
+            if (fn.endLine() >= rangeStart && fn.startLine() <= rangeEnd) {
+                out.add(String.format("- %s  [Lines %d-%d] %s(%s)",
+                        indent, fn.startLine(), fn.endLine(), fn.name(), truncateLine(fn.params(), 60)));
+            }
+        }
+        for (CsStructuralParser.ParsedClass nested : cls.nestedClasses()) {
+            collectOutlineStructures(nested, rangeStart, rangeEnd, out, indent + "  ");
+        }
+    }
+
+    private String truncateLine(String text, int maxLen) {
+        if (text == null) return "";
+        if (text.length() <= maxLen) return text;
+        return text.substring(0, maxLen) + "...";
+    }
+
     private List<LineRange> buildFunctionBoundaryChunks(Path filePath, int startLine, int endLine, int maxLines) throws IOException {
         if (endLine - startLine + 1 <= maxLines) {
             return List.of(new LineRange(startLine, endLine));
@@ -536,10 +1401,6 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         return bestLine;
     }
 
-    /**
-     * Checks whether the requested line span covers an entire class larger than maxInspectChunkLines;
-     * if so, returns the class's .summary block instead of dumping raw class code.
-     */
     private String tryResolveWholeClassSummary(String fileName, int startLine, int endLine, int maxLines) {
         if ((endLine - startLine + 1) <= maxLines) {
             return null;
@@ -564,86 +1425,6 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         return null;
     }
 
-    /**
-     * Extractive structural landmark scan (No-Think mode).
-     */
-    private String inspectRangeOutlineInChunks(
-            String approvedUnderstanding,
-            String relevantItemsManifest,
-            String planGuidance,
-            String fileName,
-            int startLine,
-            int endLine,
-            String inspectReason) throws IOException {
-
-        Path filePath = workspaceDir.resolve(fileName);
-        if (!Files.exists(filePath)) return "File not found: " + fileName;
-
-        List<String> allLines = Files.readAllLines(filePath);
-        int boundedStart = Math.max(1, Math.min(startLine, allLines.size()));
-        int boundedEnd = Math.min(allLines.size(), Math.max(startLine, endLine));
-
-        String fileManifestSubset = extractRelevantItemsForFile(relevantItemsManifest, fileName);
-        String brief = buildSnippetSpecificContext(
-                approvedUnderstanding, fileManifestSubset, planGuidance, fileName, boundedStart, boundedEnd, inspectReason);
-
-        String sysPrompt = """
-            Extract ONLY structural milestones and exact anchor line numbers from this numbered code chunk so a planner knows where to insert or edit without reading the whole function.
-            Include:
-            - Opening/closing braces of methods or blocks with exact line numbers
-            - #region / #endregion markers and major section comments with exact line numbers
-            - Key lifecycle calls (such as SuspendLayout, ResumeLayout, Controls.Add, event subscriptions) with exact line numbers
-            Output NONE if this chunk contains no relevant landmarks or anchors. Do not output thinking steps.
-            Output strictly in this format:
-            LANDMARKS:
-            <bullet points with exact line numbers, or NONE>
-            """;
-
-        int maxLines = activeMaxInspectChunkLines;
-        int splitAttempts = 0;
-
-        while (true) {
-            List<LineRange> chunks = buildFunctionBoundaryChunks(filePath, boundedStart, boundedEnd, maxLines);
-            StringBuilder combinedLandmarks = new StringBuilder();
-            boolean overflowed = false;
-
-            for (LineRange range : chunks) {
-                System.out.printf("  [Plan Inspector] Mapping outline of %s:%d-%d...%n", fileName, range.start(), range.end());
-                String numberedChunk = readNumberedLinesSlice(filePath, range.start(), range.end());
-                String userPrompt = "=== INSPECTION BRIEF ===\n" + brief
-                        + "\n\n=== NUMBERED CHUNK (" + fileName + " LINES " + range.start() + "-" + range.end() + ") ===\n"
-                        + numberedChunk;
-
-                try {
-                    String response = llamaClient.chatCompletionNoThink(sysPrompt, userPrompt);
-                    String landmarks = extractBlockAfter(response, "LANDMARKS:");
-                    if (!landmarks.isBlank() && !landmarks.trim().toUpperCase(Locale.ROOT).startsWith("NONE")) {
-                        combinedLandmarks.append(landmarks.trim()).append("\n");
-                    }
-                } catch (LlamaClient.ContextLimitExceededException cle) {
-                    if (maxLines <= 1 || splitAttempts >= limits.getMaxContextSplitDepth()) throw cle;
-                    maxLines = Math.max(1, maxLines / 2);
-                    activeMaxInspectChunkLines = Math.min(activeMaxInspectChunkLines, maxLines);
-                    splitAttempts++;
-                    System.out.printf("  [Plan Inspector] Context limit hit; shrinking max outline chunk to %d lines.%n", maxLines);
-                    overflowed = true;
-                    break;
-                }
-            }
-
-            if (!overflowed) {
-                return combinedLandmarks.isEmpty()
-                        ? "No structural landmarks found in lines " + boundedStart + "-" + boundedEnd + "."
-                        : combinedLandmarks.toString().trim();
-            }
-        }
-    }
-
-    /**
-     * Snippet inspection (Thinking enabled).
-     * Uses deterministic snippet context, function-boundary chunking, class-summary substitution
-     * for oversized whole classes, and automatic cross-file summary-first fallback if insufficient info is found.
-     */
     private String inspectSingleSnippet(
             String approvedUnderstanding,
             String relevantItemsManifest,
@@ -689,6 +1470,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
 
         int maxLines = activeMaxInspectChunkLines;
         int splitAttempts = 0;
+        boolean condensedContext = false;
 
         while (true) {
             List<LineRange> chunks = buildFunctionBoundaryChunks(filePath, boundedStart, boundedEnd, maxLines);
@@ -703,20 +1485,29 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                         + numberedSlice;
 
                 try {
-                    String response = llamaClient.chatCompletion(sysPrompt, userPrompt);
+                    String response = llamaClient.chatCompletionNoThink(sysPrompt, userPrompt, limits.getMaxTokens());
                     String findings = extractBlockAfter(response, "FINDINGS:");
                     String resolved = findings.isBlank() ? response.trim() : findings.trim();
                     if (!resolved.isBlank() && !resolved.toUpperCase(Locale.ROOT).startsWith("NONE")) {
                         combinedFindings.append(resolved).append("\n");
                     }
                 } catch (LlamaClient.ContextLimitExceededException cle) {
-                    if (maxLines <= 1 || splitAttempts >= limits.getMaxContextSplitDepth()) throw cle;
-                    maxLines = Math.max(1, maxLines / 2);
-                    activeMaxInspectChunkLines = Math.min(activeMaxInspectChunkLines, maxLines);
-                    splitAttempts++;
-                    System.out.printf("  [Plan Inspector] Context limit hit; shrinking max snippet chunk to %d lines.%n", maxLines);
-                    overflowed = true;
-                    break;
+                    if (maxLines > 1 && splitAttempts < limits.getMaxContextSplitDepth()) {
+                        maxLines = Math.max(1, maxLines / 2);
+                        activeMaxInspectChunkLines = Math.min(activeMaxInspectChunkLines, maxLines);
+                        splitAttempts++;
+                        System.out.printf("  [Plan Inspector] Context limit hit; shrinking max snippet chunk to %d lines.%n", maxLines);
+                        overflowed = true;
+                        break;
+                    }
+                    if (!condensedContext) {
+                        condensedContext = true;
+                        snippetContext = llamaClient.summarizeInternalContext(
+                                "SNIPPET-SPECIFIC CONTEXT", snippetContext, limits.getMaxContextSplitDepth());
+                        overflowed = true;
+                        break;
+                    }
+                    throw cle;
                 }
             }
 
@@ -724,21 +1515,11 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                 if (!combinedFindings.isEmpty()) {
                     return combinedFindings.toString().trim();
                 }
-                // Insufficient information found in this snippet -> check other workspace summaries (summary first, then matching sections)
-                System.out.printf("  [Plan Inspector] Insufficient info in %s:%d-%d. Checking other workspace summaries...%n",
-                        fileName, boundedStart, boundedEnd);
-                String fallback = inspectOtherWorkspaceSummariesFallback(
-                        approvedUnderstanding, relevantItemsManifest, planGuidance, fileName, inspectReason);
-                return "No relevant details found in " + fileName + " lines " + boundedStart + "-" + boundedEnd + ".\n" + fallback;
+                return "No relevant details found in " + fileName + " lines " + boundedStart + "-" + boundedEnd + ". Proceed with the information already available.";
             }
         }
     }
 
-    /**
-     * Single-summary inspection (Thinking enabled).
-     * Skips chunking when the whole summary fits within maxSummaryChunkChars, and falls back
-     * to checking other workspace summaries if insufficient info is found.
-     */
     private String inspectSingleSummary(
             String approvedUnderstanding,
             String relevantItemsManifest,
@@ -770,6 +1551,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
 
         int chunkBudget = limits.getMaxSummaryChunkChars();
         int splitAttempts = 0;
+        boolean condensedContext = false;
         while (true) {
             try {
                 List<String> chunks = SummarizerEngine.chunkSummaryFile(summaryPath, chunkBudget);
@@ -777,7 +1559,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                 for (int i = 0; i < chunks.size(); i++) {
                     String userPrompt = "=== SNIPPET-SPECIFIC CONTEXT ===\n" + snippetContext
                             + "\n\n=== SUMMARY CHUNK " + (i + 1) + "/" + chunks.size() + " ===\n" + chunks.get(i);
-                    String response = llamaClient.chatCompletion(sysPrompt, userPrompt);
+                    String response = llamaClient.chatCompletionNoThink(sysPrompt, userPrompt, limits.getMaxTokens());
                     String findings = extractBlockAfter(response, "FINDINGS:");
                     if (!findings.isBlank() && !findings.trim().toUpperCase(Locale.ROOT).startsWith("NONE")) {
                         combinedFindings.append(findings.trim()).append("\n");
@@ -786,25 +1568,23 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                 if (!combinedFindings.isEmpty()) {
                     return combinedFindings.toString().trim();
                 }
-                System.out.printf("  [Plan Inspector] Insufficient info in %s. Checking other workspace summaries...%n",
-                        summaryPath.getFileName());
-                String fallback = inspectOtherWorkspaceSummariesFallback(
-                        approvedUnderstanding, relevantItemsManifest, planGuidance, canonicalCs, inspectReason);
-                return "No relevant entries found in " + summaryPath.getFileName() + ".\n" + fallback;
+                return "No relevant entries found in " + summaryPath.getFileName() + ". Proceed with the information already available.";
             } catch (LlamaClient.ContextLimitExceededException cle) {
-                if (chunkBudget <= 1 || splitAttempts >= limits.getMaxContextSplitDepth()) throw cle;
-                chunkBudget = Math.max(1, chunkBudget / 2);
-                splitAttempts++;
-                System.out.printf("  [Plan Inspector] Context limit hit; shrinking max summary chunk to %d chars.%n", chunkBudget);
+                if (chunkBudget > 200 && splitAttempts < limits.getMaxContextSplitDepth()) {
+                    chunkBudget = Math.max(1, chunkBudget / 2);
+                    splitAttempts++;
+                    System.out.printf("  [Plan Inspector] Context limit hit; shrinking max summary chunk to %d chars.%n", chunkBudget);
+                } else if (!condensedContext) {
+                    condensedContext = true;
+                    snippetContext = llamaClient.summarizeInternalContext(
+                            "SNIPPET-SPECIFIC CONTEXT", snippetContext, limits.getMaxContextSplitDepth());
+                } else {
+                    throw cle;
+                }
             }
         }
     }
 
-    /**
-     * Cross-file summary-first fallback when inspecting a target does not yield enough info:
-     * 1. Checks each other .summary file's class/enum SUMMARY overview first (or whole summary if it fits in budget).
-     * 2. Only inspects the detailed member sections of classes flagged as relevant.
-     */
     private String inspectOtherWorkspaceSummariesFallback(
             String approvedUnderstanding,
             String relevantItemsManifest,
@@ -826,7 +1606,45 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         }
 
         String excludeStem = excludeFileName.replaceAll("(?i)\\.(cs|summary)$", "").toLowerCase(Locale.ROOT);
+        Set<String> queryTokens = extractSearchTokens((inspectReason == null ? "" : inspectReason) + " " + (planGuidance == null ? "" : planGuidance));
+
+        List<Path> prioritized = new ArrayList<>();
+        List<Path> remaining = new ArrayList<>();
+        for (Path sumPath : otherSummaries) {
+            String stem = sumPath.getFileName().toString().replaceAll("(?i)\\.summary$", "").toLowerCase(Locale.ROOT);
+            if (stem.equals(excludeStem)) continue;
+            String textLower = Files.readString(sumPath).toLowerCase(Locale.ROOT);
+            int hits = 0;
+            for (String tok : queryTokens) {
+                if (textLower.contains(tok)) hits++;
+            }
+            if (hits > 0) {
+                prioritized.add(sumPath);
+            } else {
+                remaining.add(sumPath);
+            }
+        }
+
         StringBuilder crossFileFindings = new StringBuilder();
+        scanSummaryListForFallback(prioritized, approvedUnderstanding, relevantItemsManifest, planGuidance, inspectReason, crossFileFindings);
+
+        if (crossFileFindings.isEmpty() && !remaining.isEmpty()) {
+            scanSummaryListForFallback(remaining, approvedUnderstanding, relevantItemsManifest, planGuidance, inspectReason, crossFileFindings);
+        }
+
+        return crossFileFindings.isEmpty()
+                ? "Cross-file summary check found no additional relevant entries."
+                : "Cross-file summary findings:\n" + crossFileFindings.toString().trim();
+    }
+
+    private void scanSummaryListForFallback(
+            List<Path> summaryPaths,
+            String approvedUnderstanding,
+            String relevantItemsManifest,
+            String planGuidance,
+            String inspectReason,
+            StringBuilder crossFileFindings) throws IOException {
+
         int chunkBudget = limits.getMaxSummaryChunkChars();
 
         String overviewSysPrompt = """
@@ -844,10 +1662,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             <concise facts with file name and exact line ranges, or NONE>
             """;
 
-        for (Path sumPath : otherSummaries) {
-            String stem = sumPath.getFileName().toString().replaceAll("(?i)\\.summary$", "").toLowerCase(Locale.ROOT);
-            if (stem.equals(excludeStem)) continue;
-
+        for (Path sumPath : summaryPaths) {
             SummarizerEngine.ParsedSummaryFile parsed = SummarizerEngine.parseSummaryFile(sumPath);
             String fullText = Files.readString(sumPath).trim();
             String brief = buildSnippetSpecificContext(
@@ -859,46 +1674,25 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                     1,
                     inspectReason);
 
-            // Fast-path: if the whole .summary fits within maxSummaryChunkChars, check it in one call
             if (fullText.length() <= chunkBudget) {
-                String userPrompt = "=== SNIPPET-SPECIFIC CONTEXT ===\n" + brief
-                        + "\n\n=== FULL SUMMARY (" + sumPath.getFileName() + ") ===\n" + fullText;
-                String resp = llamaClient.chatCompletion(detailSysPrompt, userPrompt);
-                String findings = extractBlockAfter(resp, "FINDINGS:");
-                if (!findings.isBlank() && !findings.trim().toUpperCase(Locale.ROOT).startsWith("NONE")) {
+                String findings = callDetailSummaryExtractWithRecovery(detailSysPrompt, brief, sumPath.getFileName().toString(), fullText, 0);
+                if (!findings.isBlank()) {
                     crossFileFindings.append("[").append(parsed.sourceFileName()).append("]\n")
-                                     .append(findings.trim()).append("\n");
+                                     .append(findings).append("\n");
                 }
                 continue;
             }
 
-            // Step 1: Check class/enum SUMMARY overview first
-            StringBuilder overview = new StringBuilder(parsed.fileHeader()).append("\n\n");
-            for (String eb : parsed.topEnumBlocks()) {
-                overview.append(eb).append("\n\n");
-            }
-            for (SummarizerEngine.ParsedSummaryClass cls : parsed.classes()) {
-                overview.append(cls.headerAndSummary()).append("\n\n");
-            }
-
-            String ovResp = llamaClient.chatCompletion(
-                    overviewSysPrompt,
-                    "=== SNIPPET-SPECIFIC CONTEXT ===\n" + brief + "\n\n=== SUMMARY OVERVIEW ===\n" + overview.toString().trim());
-            String relField = extractField(ovResp, "RELEVANT_CLASSES:");
-            if (relField.isBlank() || relField.equalsIgnoreCase("NONE")) {
+            Set<String> matchedClasses = triageFallbackOverviewWithRecovery(
+                    overviewSysPrompt, brief, parsed.fileHeader(), parsed.topEnumBlocks(), parsed.classes(), 0);
+            if (matchedClasses.isEmpty()) {
                 continue;
             }
 
-            boolean checkAll = relField.equalsIgnoreCase("ALL");
-            Set<String> targetClasses = new HashSet<>();
-            for (String part : relField.split(",")) {
-                if (!part.trim().isEmpty()) targetClasses.add(part.trim().toLowerCase(Locale.ROOT));
-            }
-
-            // Step 2: Batch only the non-summary member sections of all matching classes into chunks
+            boolean checkAll = matchedClasses.contains("ALL");
             List<SummarizerEngine.ParsedSummaryClass> matchingClasses = new ArrayList<>();
             for (SummarizerEngine.ParsedSummaryClass cls : parsed.classes()) {
-                if (checkAll || targetClasses.contains(cls.name().toLowerCase(Locale.ROOT))) {
+                if (checkAll || matchedClasses.contains(cls.name().toLowerCase(Locale.ROOT))) {
                     matchingClasses.add(cls);
                 }
             }
@@ -906,25 +1700,116 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             List<String> memberChunks = SummarizerEngine.chunkFlaggedClassesMembersOnly(
                     parsed.fileHeader(), matchingClasses, chunkBudget);
             for (String mc : memberChunks) {
-                String dResp = llamaClient.chatCompletion(
-                        detailSysPrompt,
-                        "=== SNIPPET-SPECIFIC CONTEXT ===\n" + brief + "\n\n=== FLAGGED MEMBER SECTIONS ===\n" + mc);
-                String findings = extractBlockAfter(dResp, "FINDINGS:");
-                if (!findings.isBlank() && !findings.trim().toUpperCase(Locale.ROOT).startsWith("NONE")) {
+                String findings = callDetailSummaryExtractWithRecovery(detailSysPrompt, brief, parsed.sourceFileName(), mc, 0);
+                if (!findings.isBlank()) {
                     crossFileFindings.append("[").append(parsed.sourceFileName()).append("]\n")
-                                     .append(findings.trim()).append("\n");
+                                     .append(findings).append("\n");
                 }
             }
         }
-
-        return crossFileFindings.isEmpty()
-                ? "Cross-file summary check found no additional relevant entries."
-                : "Cross-file summary findings:\n" + crossFileFindings.toString().trim();
     }
 
-    /**
-     * Deterministic snippet-specific context builder (zero LLM calls).
-     */
+    private Set<String> triageFallbackOverviewWithRecovery(
+            String overviewSysPrompt,
+            String brief,
+            String fileHeader,
+            List<String> topEnumBlocks,
+            List<SummarizerEngine.ParsedSummaryClass> classes,
+            int depth) {
+        if (classes.isEmpty() && topEnumBlocks.isEmpty()) return Set.of();
+
+        StringBuilder overview = new StringBuilder(fileHeader).append("\n\n");
+        for (String eb : topEnumBlocks) {
+            overview.append(eb).append("\n\n");
+        }
+        for (SummarizerEngine.ParsedSummaryClass cls : classes) {
+            overview.append(cls.headerAndSummary()).append("\n\n");
+        }
+
+        try {
+            String ovResp = llamaClient.chatCompletion(
+                    overviewSysPrompt,
+                    "=== SNIPPET-SPECIFIC CONTEXT ===\n" + brief + "\n\n=== SUMMARY OVERVIEW ===\n" + overview.toString().trim());
+            String relField = extractField(ovResp, "RELEVANT_CLASSES:");
+            if (relField.isBlank() || relField.equalsIgnoreCase("NONE")) {
+                return Set.of();
+            }
+            Set<String> result = new LinkedHashSet<>();
+            if (relField.equalsIgnoreCase("ALL")) {
+                result.add("ALL");
+                return result;
+            }
+            for (String part : relField.split(",")) {
+                if (!part.trim().isEmpty()) result.add(part.trim().toLowerCase(Locale.ROOT));
+            }
+            return result;
+        } catch (LlamaClient.ContextLimitExceededException cle) {
+            if (depth >= limits.getMaxContextSplitDepth()) {
+                throw cle;
+            }
+            if (classes.size() >= 2) {
+                int mid = classes.size() / 2;
+                Set<String> merged = new LinkedHashSet<>();
+                merged.addAll(triageFallbackOverviewWithRecovery(overviewSysPrompt, brief, fileHeader, topEnumBlocks, classes.subList(0, mid), depth + 1));
+                merged.addAll(triageFallbackOverviewWithRecovery(overviewSysPrompt, brief, fileHeader, List.of(), classes.subList(mid, classes.size()), depth + 1));
+                return merged;
+            }
+            Set<String> fallback = new LinkedHashSet<>();
+            for (SummarizerEngine.ParsedSummaryClass cls : classes) {
+                fallback.add(cls.name().toLowerCase(Locale.ROOT));
+            }
+            return fallback;
+        }
+    }
+
+    private String callDetailSummaryExtractWithRecovery(
+            String detailSysPrompt,
+            String brief,
+            String label,
+            String summaryText,
+            int depth) {
+        String userPrompt = "=== SNIPPET-SPECIFIC CONTEXT ===\n" + brief
+                + "\n\n=== SUMMARY SECTION (" + label + ") ===\n" + summaryText;
+        try {
+            String resp = llamaClient.chatCompletion(detailSysPrompt, userPrompt);
+            String findings = extractBlockAfter(resp, "FINDINGS:");
+            if (findings.isBlank() || findings.trim().toUpperCase(Locale.ROOT).startsWith("NONE")) {
+                return "";
+            }
+            return findings.trim();
+        } catch (LlamaClient.ContextLimitExceededException cle) {
+            if (depth >= limits.getMaxContextSplitDepth()) {
+                throw cle;
+            }
+            List<String> halves = splitTextInHalfLossless(summaryText);
+            if (halves.size() < 2) {
+                String condensedBrief = llamaClient.summarizeInternalContext(
+                        "SNIPPET-SPECIFIC CONTEXT", brief, limits.getMaxContextSplitDepth());
+                return callDetailSummaryExtractWithRecovery(detailSysPrompt, condensedBrief, label, summaryText, depth + 1);
+            }
+            String left = callDetailSummaryExtractWithRecovery(detailSysPrompt, brief, label + " [1/2]", halves.get(0), depth + 1);
+            String right = callDetailSummaryExtractWithRecovery(detailSysPrompt, brief, label + " [2/2]", halves.get(1), depth + 1);
+            return (left + "\n" + right).trim();
+        }
+    }
+
+    private Set<String> extractSearchTokens(String text) {
+        Set<String> tokens = new LinkedHashSet<>();
+        if (text == null || text.isBlank()) return tokens;
+        Set<String> stopWords = Set.of(
+                "the", "and", "for", "that", "this", "with", "from", "into", "where", "which", "need",
+                "find", "check", "exact", "line", "lines", "file", "method", "class", "code", "anchor", "what"
+        );
+        Matcher m = Pattern.compile("[A-Za-z_][A-Za-z0-9_]{2,}").matcher(text);
+        while (m.find()) {
+            String tok = m.group().toLowerCase(Locale.ROOT);
+            if (!stopWords.contains(tok)) {
+                tokens.add(tok);
+            }
+        }
+        return tokens;
+    }
+
     private String buildSnippetSpecificContext(
             String approvedUnderstanding,
             String fileManifestSubset,
@@ -949,10 +1834,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         return sb.toString().trim();
     }
 
-    /**
-     * Guidance compliance check (Thinking enabled so multi-constraint rules are verified accurately).
-     */
-    private String verifyPlanAppliesGuidance(String planGuidance, String rawTargetsBlock) {
+    private String verifyPlanAppliesGuidanceWithRecovery(String planGuidance, String rawTargetsBlock, int depth) {
         if (rawTargetsBlock == null || rawTargetsBlock.isBlank()) {
             return "TARGETS_TO_MODIFY is empty.";
         }
@@ -970,15 +1852,39 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         String userPrompt = "=== USER PLAN GUIDANCE ===\n" + planGuidance
                 + "\n\n=== TARGETS_TO_MODIFY ===\n" + rawTargetsBlock;
 
-        String response = llamaClient.chatCompletion(sysPrompt, userPrompt);
-        String met = extractField(response, "GUIDANCE_MET:").toUpperCase(Locale.ROOT);
-        if (met.contains("YES") && !met.contains("NO")) {
-            return "";
+        try {
+            String response = llamaClient.chatCompletionNoThink(sysPrompt, userPrompt,limits.getMaxTokens());
+            String met = extractField(response, "GUIDANCE_MET:").toUpperCase(Locale.ROOT);
+            if (met.contains("YES") && !met.contains("NO")) {
+                return "";
+            }
+            String missing = extractBlockAfter(response, "MISSING:");
+            return (missing.isBlank() || missing.equalsIgnoreCase("NONE"))
+                    ? "TARGETS_TO_MODIFY did not apply: " + planGuidance
+                    : missing;
+        } catch (LlamaClient.ContextLimitExceededException cle) {
+            if (depth >= limits.getMaxContextSplitDepth()) {
+                throw cle;
+            }
+            if (planGuidance.length() >= rawTargetsBlock.length()) {
+                List<String> halves = splitTextInHalfLossless(planGuidance);
+                if (halves.size() == 2) {
+                    String m1 = verifyPlanAppliesGuidanceWithRecovery(halves.get(0), rawTargetsBlock, depth + 1);
+                    String m2 = verifyPlanAppliesGuidanceWithRecovery(halves.get(1), rawTargetsBlock, depth + 1);
+                    return (m1 + "\n" + m2).trim();
+                }
+            } else {
+                List<String> halves = splitTextInHalfLossless(rawTargetsBlock);
+                if (halves.size() == 2) {
+                    String m1 = verifyPlanAppliesGuidanceWithRecovery(planGuidance, halves.get(0), depth + 1);
+                    if (m1.isBlank()) return "";
+                    String m2 = verifyPlanAppliesGuidanceWithRecovery(planGuidance, halves.get(1), depth + 1);
+                    if (m2.isBlank()) return "";
+                    return m1.length() <= m2.length() ? m1 : m2;
+                }
+            }
+            throw cle;
         }
-        String missing = extractBlockAfter(response, "MISSING:");
-        return (missing.isBlank() || missing.equalsIgnoreCase("NONE"))
-                ? "TARGETS_TO_MODIFY did not apply: " + planGuidance
-                : missing;
     }
 
     private String validatePlanStepsAgainstFiles(
@@ -1074,13 +1980,32 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         return errors.toString().trim();
     }
 
+    private String combineCsvNames(String a, String b) {
+        Set<String> unique = new LinkedHashSet<>();
+        for (String src : List.of(a == null ? "" : a, b == null ? "" : b)) {
+            for (String part : src.split(",")) {
+                String trimmed = part.trim();
+                if (!trimmed.isEmpty() && !trimmed.equalsIgnoreCase("NONE")) {
+                    unique.add(trimmed);
+                }
+            }
+        }
+        return String.join(", ", unique);
+    }
+
     private String extractRelevantItemsForFile(String manifest, String fileName) {
         if (manifest == null || manifest.isBlank()) return "(None listed)";
+        String targetLower = ensureCsExtension(fileName.trim()).toLowerCase(Locale.ROOT);
+        Pattern filePat = Pattern.compile("(?i)FILE:\\s*([^|]+)");
         Set<String> uniqueLines = new LinkedHashSet<>();
         for (String line : manifest.split("\\r?\\n")) {
             String trimmed = line.trim();
-            if (trimmed.contains(fileName)) {
-                uniqueLines.add(trimmed);
+            Matcher m = filePat.matcher(trimmed);
+            if (m.find()) {
+                String entryFile = ensureCsExtension(m.group(1).trim()).toLowerCase(Locale.ROOT);
+                if (entryFile.equals(targetLower)) {
+                    uniqueLines.add(trimmed);
+                }
             }
         }
         return uniqueLines.isEmpty() ? "(None listed)" : String.join("\n", uniqueLines);
@@ -1088,6 +2013,8 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
 
     public static List<DiffAndPatchManager.PlanStep> parseTargetManifest(String rawTargets) {
         List<DiffAndPatchManager.PlanStep> rawList = new ArrayList<>();
+        if (rawTargets == null || rawTargets.isBlank()) return rawList;
+
         Pattern p = Pattern.compile(
                 "(?:ACTION:\\s*(MODIFY|INSERT_BEFORE|INSERT_AFTER|CREATE_FILE)\\s*\\|\\s*)?"
                 + "FILE:\\s*([^|]+)\\|\\s*TARGET:\\s*([^|]+)\\|\\s*LINES:\\s*(\\d+)(?:-(\\d+))?\\s*\\|\\s*GOAL:\\s*(.+)",
@@ -1100,7 +2027,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                 String actionStr = (m.group(1) != null) ? m.group(1).trim().toUpperCase(Locale.ROOT) : "MODIFY";
                 DiffAndPatchManager.ActionType actionType = DiffAndPatchManager.ActionType.valueOf(actionStr);
 
-                String file = m.group(2).trim();
+                String file = ensureCsExtension(m.group(2).trim());
                 if (isSummaryPath(file)) {
                     System.out.println("  [Security Guard] Ignoring modification target on summary file: " + file);
                     continue;
@@ -1164,9 +2091,63 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             }
         }
 
+        List<DiffAndPatchManager.PlanStep> folded = new ArrayList<>();
+        for (DiffAndPatchManager.PlanStep candidate : merged) {
+            if (candidate.actionType == DiffAndPatchManager.ActionType.INSERT_BEFORE
+                    || candidate.actionType == DiffAndPatchManager.ActionType.INSERT_AFTER) {
+                int enclosingIdx = -1;
+                for (int i = 0; i < folded.size(); i++) {
+                    DiffAndPatchManager.PlanStep mStep = folded.get(i);
+                    if (mStep.actionType == DiffAndPatchManager.ActionType.MODIFY && mStep.file.equals(candidate.file)) {
+                        boolean insideBefore = candidate.actionType == DiffAndPatchManager.ActionType.INSERT_BEFORE
+                                && candidate.startLine > mStep.startLine && candidate.startLine <= mStep.endLine;
+                        boolean insideAfter = candidate.actionType == DiffAndPatchManager.ActionType.INSERT_AFTER
+                                && candidate.endLine >= mStep.startLine && candidate.endLine < mStep.endLine;
+                        if (insideBefore || insideAfter) {
+                            enclosingIdx = i;
+                            break;
+                        }
+                    }
+                }
+                if (enclosingIdx != -1) {
+                    DiffAndPatchManager.PlanStep mStep = folded.get(enclosingIdx);
+                    String placement = candidate.actionType == DiffAndPatchManager.ActionType.INSERT_BEFORE
+                            ? "before line " + candidate.startLine
+                            : "after line " + candidate.endLine;
+                    String combinedGoal = mStep.conceptualChange.contains(candidate.conceptualChange)
+                            ? mStep.conceptualChange
+                            : mStep.conceptualChange + " | Also insert " + placement + " (" + candidate.targetName + "): " + candidate.conceptualChange;
+                    folded.set(enclosingIdx, new DiffAndPatchManager.PlanStep(
+                            0, DiffAndPatchManager.ActionType.MODIFY, mStep.file, mStep.targetName, mStep.startLine, mStep.endLine, combinedGoal));
+                    continue;
+                }
+            }
+            folded.add(candidate);
+        }
+
+        List<DiffAndPatchManager.PlanStep> deduped = new ArrayList<>();
+        Map<String, Integer> seenStepIndex = new HashMap<>();
+        for (DiffAndPatchManager.PlanStep s : folded) {
+            String key = s.actionType + "|" + s.file.toLowerCase(Locale.ROOT) + "|"
+                    + s.startLine + "-" + s.endLine + "|" + s.targetName.toLowerCase(Locale.ROOT);
+            Integer existingIdx = seenStepIndex.get(key);
+            if (existingIdx == null) {
+                seenStepIndex.put(key, deduped.size());
+                deduped.add(s);
+            } else {
+                DiffAndPatchManager.PlanStep prev = deduped.get(existingIdx);
+                if (!prev.conceptualChange.equalsIgnoreCase(s.conceptualChange)
+                        && !prev.conceptualChange.contains(s.conceptualChange)) {
+                    String mergedGoal = prev.conceptualChange + " | Also: " + s.conceptualChange;
+                    deduped.set(existingIdx, new DiffAndPatchManager.PlanStep(
+                            0, prev.actionType, prev.file, prev.targetName, prev.startLine, prev.endLine, mergedGoal));
+                }
+            }
+        }
+
         List<DiffAndPatchManager.PlanStep> numbered = new ArrayList<>();
-        for (int i = 0; i < merged.size(); i++) {
-            DiffAndPatchManager.PlanStep s = merged.get(i);
+        for (int i = 0; i < deduped.size(); i++) {
+            DiffAndPatchManager.PlanStep s = deduped.get(i);
             numbered.add(new DiffAndPatchManager.PlanStep(
                     i + 1, s.actionType, s.file, s.targetName, s.startLine, s.endLine, s.conceptualChange));
         }

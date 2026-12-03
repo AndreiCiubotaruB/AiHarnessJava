@@ -44,6 +44,10 @@ public class InteractionController {
         System.out.flush();
     }
 
+    public static void printDelimiter() {
+        System.out.print("\n-----------------------------\n\n");
+    }
+
     public void notifyWorkflowEnded(String message) {
         if (message != null && !message.isBlank()) {
             System.out.println("\n" + message);
@@ -125,6 +129,11 @@ public class InteractionController {
                 "Maximum characters for a single-pass Verify call or a per-step diff hunk block. Smaller diffs verify in one call; larger diffs switch to per-step + cross-file integration verify.",
                 defaults.getMaxVerifyChunkChars(), 1));
 
+        limits.setMaxReasoningChunks(askLimit(
+                "14. Max Reasoning Chunks Before Fallback (0 = unlimited)",
+                "Maximum reasoning chunks allowed with 0 output chunks before aborting a stuck <think> loop and retrying once with enable_thinking=false. Set to 0 to disable.",
+                defaults.getMaxReasoningChunks(), 0));
+
         return limits;
     }
 
@@ -176,6 +185,7 @@ public class InteractionController {
             if (ambiguities != null && !ambiguities.isBlank() && !ambiguities.equalsIgnoreCase("NONE")) {
                 System.out.println("  Detected Ambiguities: " + ambiguities);
             }
+            printDelimiter();
             System.out.println("  Proposed Understanding ('y'): " + proposedUnderstanding);
             System.out.print("Action (y = proceed to Prepare, r = retry with same context, or type guidance text):\n> ");
 

@@ -89,7 +89,9 @@ public class SummarizerEngine {
         Files.createDirectories(outDir);
 
         String fileName = csFile.getFileName().toString();
-        String outFileName = fileName.substring(0, fileName.length() - 3) + ".summary";
+        int lastDot = fileName.lastIndexOf('.');
+        String stem = (lastDot > 0) ? fileName.substring(0, lastDot) : fileName;
+        String outFileName = stem + ".summary";
         Path outFile = outDir.resolve(outFileName);
 
         StringBuilder sb = new StringBuilder();
@@ -159,7 +161,7 @@ public class SummarizerEngine {
         sb.append(indent).append("  [").append(label).append("]\n");
         if (!vars.isEmpty()) {
             String varList = vars.stream()
-                    .map(v -> v.type() + " " + v.name())
+                    .map(v -> v.type() + " " + v.name() + " [Line " + v.line() + "]")
                     .collect(java.util.stream.Collectors.joining(", "));
             sb.append(indent).append("    VARIABLES: ").append(varList).append("\n");
         }
