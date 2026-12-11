@@ -82,7 +82,7 @@ public class MainCli {
         System.out.println("====================================================");
         System.out.println("1. Workflow 1: Summarize all .cs files in a folder (0 further input)");
         System.out.println("2. Workflow 1: Summarize a single .cs file (0 further input)");
-        System.out.println("3. Workflow 2: Run 5-Stage Interactive Agentic Workflow");
+        System.out.println("3. Workflow 2: Run 4-Stage Interactive Agentic Workflow");
         InteractionController.ping();
         System.out.print("\nSelect workflow (1/2/3): ");
 
@@ -197,10 +197,11 @@ public class MainCli {
               java MainCli                                (Interactive Menu)
 
             Environment Variables:
-              LLAMA_SERVER_URL    (default: http://127.0.0.1:8080)
-              LLAMA_MODEL_NAME    (default: local-model)
-              LLAMA_MAX_TOKENS    (default: 24000)
-              LLAMA_CONTEXT_SIZE  (optional: total server context budget in tokens)
+              LLAMA_SERVER_URL        (default: http://127.0.0.1:8080)
+              LLAMA_MODEL_NAME        (default: local-model)
+              LLAMA_MAX_TOKENS        (default: 15000)
+              LLAMA_CONTEXT_SIZE      (optional: total server context budget in tokens)
+              LLAMA_REASONING_BUDGET  (optional: reasoning token budget; unset/0 = unlimited)
             """);
     }
 }

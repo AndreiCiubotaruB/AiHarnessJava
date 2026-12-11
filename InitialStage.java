@@ -185,17 +185,16 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
         String userPayload = "PREVIOUS UNDERSTANDING:\n" + latestUnderstanding + "\n\n"
                 + "LATEST GUIDANCE PROMPT:\n" + latestGuidance;
         String response = llamaClient.chatCompletion(guidedSysPrompt, userPayload);
-        String ambiguities = extractField(response, "AMBIGUITIES:");
-        String understanding = extractBlockAfter(response, "UNDERSTANDING:");
-        int trailingAmbIdx = understanding.indexOf("\nAMBIGUITIES:");
-        if (trailingAmbIdx != -1) {
-            understanding = understanding.substring(0, trailingAmbIdx).trim();
-        }
-        return new UnderstandingOutput(ambiguities, understanding);
-    }
 
-    private UnderstandingOutput parseUnderstandingResponse(String response) {
-        String ambiguities = extractField(response, "AMBIGUITIES:");
+        String ambiguities = extractBlockAfter(response, "AMBIGUITIES:");
+        int undInAmbIdx = ambiguities.indexOf("UNDERSTANDING:");
+        if (undInAmbIdx != -1) {
+            ambiguities = ambiguities.substring(0, undInAmbIdx).trim();
+        }
+        if (ambiguities.isBlank()) {
+            ambiguities = "NONE";
+        }
+
         String understanding = extractBlockAfter(response, "UNDERSTANDING:");
         int trailingAmbIdx = understanding.indexOf("\nAMBIGUITIES:");
         if (trailingAmbIdx != -1) {
@@ -209,9 +208,9 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
             String latestGuidance,
             int depth) {
 
-        if (depth > limits.getMaxContextSplitDepth()) {
+        if (depth > getActiveMaxContextSplitDepth()) {
             throw new LlamaClient.ContextLimitExceededException(
-                    "Stage 1 exceeded max context split depth (" + limits.getMaxContextSplitDepth() + ").");
+                    "Stage 1 exceeded max context split depth (" + getActiveMaxContextSplitDepth() + ").");
         }
 
         if (latestGuidance == null || latestGuidance.isBlank()) {

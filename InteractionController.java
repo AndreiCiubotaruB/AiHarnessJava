@@ -1,5 +1,6 @@
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Locale;
 import java.util.Scanner;
 
 public class InteractionController {
@@ -22,8 +23,11 @@ public class InteractionController {
 
     public enum VerifyFinalType {
         YES,
-        NO
+        NO,
+        FEEDBACK
     }
+
+    public record VerifyFinalDecision(VerifyFinalType type, String feedback) {}
 
     public enum VerifyLimitType {
         REVERT,
@@ -31,7 +35,7 @@ public class InteractionController {
         CONTINUE
     }
 
-    public record VerifyLimitDecision(VerifyLimitType type, int extraIterations) {}
+    public record VerifyLimitDecision(VerifyLimitType type, int extraIterations, String feedback) {}
 
     private final Scanner scanner;
 
@@ -40,12 +44,16 @@ public class InteractionController {
     }
 
     public static void ping() {
+        try {
+            java.awt.Toolkit.getDefaultToolkit().beep();
+        } catch (Throwable ignored) {
+        }
         System.out.print("\007");
         System.out.flush();
     }
 
     public static void printDelimiter() {
-        System.out.print("\n-----------------------------\n\n");
+        System.out.print("\n----------------\n\n");
     }
 
     public void notifyWorkflowEnded(String message) {
@@ -65,74 +73,84 @@ public class InteractionController {
         WorkflowLimits limits = new WorkflowLimits();
 
         limits.setMaxThinkSteps(askLimit(
-                "1. Max Think / Execute Step Retries",
-                "How many internal reasoning turns (ThinkLoop) a stage may take per call, and how many retries Stage 4 (Execute) gets per step before passing the candidate to Verify.",
+                "1. Max Think / Validation / Execute Step Retries",
+                "How many internal reasoning turns (ThinkLoop) a stage may take per call, how many validation retries Stage 3 (Plan) gets, and how many local validation retries Stage 4 (Execute & Verify) gets per task before asking to allow more.",
                 defaults.getMaxThinkSteps(), 1));
 
         limits.setMaxVerifyIterations(askLimit(
-                "2. Max Automatic Execute -> Verify -> Revert Iterations",
-                "How many times Stage 4+5 automatically revert and retry without asking you. On the final failed attempt, you are prompted BEFORE reverting (revert, keep, or add more cycles).",
+                "2. Max Automatic Execute -> Verify Iterations",
+                "How many times Stage 4 automatically retries verification failures before asking you (continue with optional feedback, revert, or keep).",
                 defaults.getMaxVerifyIterations(), 1));
 
-        limits.setMaxPlanInspections(askLimit(
-                "3. Max Plan Inspections",
-                "How many single-target snippet/outline/summary inspections Stage 3 (Plan) can run before asking if you want to allow more.",
-                defaults.getMaxPlanInspections(), 1));
-
-        limits.setMaxPlanValidationRetries(askLimit(
-                "4. Max Plan Validation Retries",
-                "How many automatic self-correction retries Stage 3 (Plan) performs when line ranges or user guidance checks fail, before asking if you want to allow more.",
-                defaults.getMaxPlanValidationRetries(), 1));
-
         limits.setMaxContextSplitDepth(askLimit(
-                "5. Max Context-Overflow Split Depth",
+                "3. Max Context-Overflow Split Depth",
                 "How many recursive halving splits any stage may perform automatically if llama-server returns a Context Limit Exceeded error (e.g., depth 4 = up to 16 parts) before asking you to increase.",
                 defaults.getMaxContextSplitDepth(), 1));
 
         limits.setMaxTokens(askLimit(
-                "6. LLM Max Tokens per Request",
+                "4. LLM Max Tokens per Request",
                 "The max_tokens output cap sent to llama-server on each request. Must fit comfortably within your local llama-server context window.",
                 defaults.getMaxTokens(), 1));
 
         limits.setMaxSummaryChunkChars(askLimit(
-                "7. Max Summary Chunk Size (characters)",
-                "Maximum characters of a .summary file (or class member list) sent per Prepare/Plan call. Splits happen cleanly between classes/members; smaller summaries fit in one call.",
+                "5. Max Summary Chunk Size (characters)",
+                "Maximum characters of a .summary file (or class member list) sent per Stage 2 (Prepare) call. Splits happen cleanly between classes/members; smaller summaries fit in one call.",
                 defaults.getMaxSummaryChunkChars(), 1));
 
         limits.setMaxSummarizerSliceChars(askLimit(
-                "8. Max Summarizer Code Slice (characters)",
+                "6. Max Summarizer Code Slice (characters)",
                 "Maximum characters of a single C# function or class overview sent to the summarizer when regenerating .summary files. Cuts at a clean line boundary if exceeded.",
                 defaults.getMaxSummarizerSliceChars(), 1));
 
         limits.setMaxAccumulatedThoughtChars(askLimit(
-                "9. Max Accumulated Internal Thoughts (characters)",
+                "7. Max Accumulated Internal Thoughts (characters)",
                 "Maximum characters of prior ThinkLoop thoughts kept across steps before they are condensed via LLM (never applies to user-written text).",
                 defaults.getMaxAccumulatedThoughtChars(), 1));
 
-        limits.setMaxInspectionNotesChars(askLimit(
-                "10. Max Plan Inspection Notes Buffer (characters)",
-                "Maximum characters of extracted inspection findings held during Stage 3 (Plan) before condensing older notes to keep context small.",
-                defaults.getMaxInspectionNotesChars(), 1));
-
         limits.setMaxInspectChunkLines(askLimit(
-                "11. Max Plan Code Inspection Chunk (lines)",
-                "Maximum C# source lines opened in a single Plan inspection call. Chunks break BEFORE function boundaries; if a whole class exceeds this, its .summary is passed instead.",
+                "8. Max Execute Code Slice (lines)",
+                "Maximum C# source lines opened in a single Stage 4 task execution call before falling back to a structural outline + summary slice.",
                 defaults.getMaxInspectChunkLines(), 1));
 
         limits.setMaxExecuteReadOnlyPaddingLines(askLimit(
-                "12. Max Execute Read-Only Context Padding (lines)",
-                "Maximum surrounding read-only lines shown before and after the target slice during Stage 4 (Execute) for indentation/context matching. Automatically reduced on context overflow.",
+                "9. Max Execute Read-Only Context Padding (lines)",
+                "Maximum surrounding read-only lines shown before and after the target slice during Stage 4 (Execute & Verify) for indentation/context matching. Automatically reduced on context overflow.",
                 defaults.getMaxExecuteReadOnlyPaddingLines(), 0));
 
         limits.setMaxVerifyChunkChars(askLimit(
-                "13. Max Verify Chunk Size (characters)",
-                "Maximum characters for a single-pass Verify call or a per-step diff hunk block. Smaller diffs verify in one call; larger diffs switch to per-step + cross-file integration verify.",
+                "10. Max Verify Diff Chunk Size (characters)",
+                "Maximum characters of diffs verified in a single Stage 4 Phase 2 call. Larger diffs are verified in size-bounded batches before the holistic cross-file check.",
                 defaults.getMaxVerifyChunkChars(), 1));
 
         limits.setMaxReasoningChunks(askLimit(
-                "14. Max Reasoning Chunks Before Fallback (0 = unlimited)",
+                "11. Max Reasoning Chunks Before Fallback (0 = unlimited)",
                 "Maximum reasoning chunks allowed with 0 output chunks before aborting a stuck <think> loop and retrying once with enable_thinking=false. Set to 0 to disable.",
                 defaults.getMaxReasoningChunks(), 0));
+
+        limits.setMaxLandmarksPerChunk(askLimit(
+                "12. Max landmarks per chunk (oversized symbol anchors/outlines)", 
+                "",
+                defaults.getMaxLandmarksPerChunk(), 1));
+
+        limits.setMaxSectionAnchorChunkChars(askLimit(
+                "13. Max section anchor chunk chars", 
+                "", 
+                defaults.getMaxSectionAnchorChunkChars(), 1));
+
+        limits.setMaxReferenceContextChars(askLimit(
+                "14. Max reference context chars (Stage 4 DEPS & manifest)", 
+                "", 
+                defaults.getMaxReferenceContextChars(), 1));
+
+        limits.setMaxDepSnippetLines(askLimit(
+                "15. Max lines per inline DEPS snippet", 
+                "", 
+                defaults.getMaxDepSnippetLines(), 1));
+
+        limits.setMaxFeedbackContextChars(askLimit(
+                "16. Max feedback/migration diff context chars",  
+                "",
+                defaults.getMaxFeedbackContextChars(), 1));
 
         return limits;
     }
@@ -225,43 +243,118 @@ public class InteractionController {
         }
     }
 
-    public VerifyFinalType awaitVerifyFinalGate() {
-        while (true) {
-            ping();
-            System.out.print("\n[Stage 5: Verify Gate] Action (y = finalize changes and update summaries, n = revert all changes and exit):\n> ");
-            String input = scanner.nextLine().trim();
+    public enum PlanGateType {
+        YES,
+        RETRY,
+        PREVIOUS,
+        GUIDANCE
+    }
 
-            if (input.equalsIgnoreCase("y")) {
-                return VerifyFinalType.YES;
+    public record PlanGateDecision(PlanGateType type, String guidanceText) {}
+
+    public PlanGateDecision awaitPlanStageGate(boolean allowPrevious) {
+        while (true) {
+            if (allowPrevious) {
+                System.out.print("\n[Plan Gate] Action (y = proceed to Execute & Verify, r = retry with same context, p = show previous plan before guidance, or type guidance):\n> ");
+            } else {
+                System.out.print("\n[Plan Gate] Action (y = proceed to Execute & Verify, r = retry with same context, or type guidance):\n> ");
             }
-            if (input.equalsIgnoreCase("n")) {
-                return VerifyFinalType.NO;
+            String input = scanner.nextLine().trim();
+            if (input.isEmpty()) {
+                continue;
             }
-            System.out.println("Please enter 'y' or 'n'.");
+            if (input.equalsIgnoreCase("y") || input.equalsIgnoreCase("yes")) {
+                return new PlanGateDecision(PlanGateType.YES, "");
+            }
+            if (input.equalsIgnoreCase("r") || input.equalsIgnoreCase("retry")) {
+                return new PlanGateDecision(PlanGateType.RETRY, "");
+            }
+            if (allowPrevious && (input.equalsIgnoreCase("p") || input.equalsIgnoreCase("prev") || input.equalsIgnoreCase("previous"))) {
+                return new PlanGateDecision(PlanGateType.PREVIOUS, "");
+            }
+            return new PlanGateDecision(PlanGateType.GUIDANCE, input);
         }
     }
 
-    public VerifyLimitDecision awaitVerifyLimitGate(int completedAttempts) {
+    public VerifyFinalDecision awaitVerifyFinalGate() {
         while (true) {
             ping();
-            System.out.printf("%n[Stage 5: Verify Iteration Limit Reached (%d attempt(s) failed)]%n", completedAttempts);
-            System.out.print("Changes are still on disk (not yet reverted). Action (r = revert all changes and exit, k = keep changes and exit, or enter a number of additional Execute/Verify retries):\n> ");
+            System.out.print("\n[Stage 4: Verify Gate] Action (y = finalize changes and update summaries, n = revert all changes and exit, or type feedback to revise):\n> ");
             String input = scanner.nextLine().trim();
 
-            if (input.equalsIgnoreCase("r")) {
-                return new VerifyLimitDecision(VerifyLimitType.REVERT, 0);
+            if (input.isEmpty()) {
+                System.out.println("Please enter 'y', 'n', or feedback text.");
+                continue;
             }
-            if (input.equalsIgnoreCase("k")) {
-                return new VerifyLimitDecision(VerifyLimitType.KEEP_AND_EXIT, 0);
+            if (input.equalsIgnoreCase("y")) {
+                return new VerifyFinalDecision(VerifyFinalType.YES, "");
+            }
+            if (input.equalsIgnoreCase("n")) {
+                return new VerifyFinalDecision(VerifyFinalType.NO, "");
+            }
+            return new VerifyFinalDecision(VerifyFinalType.FEEDBACK, input);
+        }
+    }
+
+    public VerifyLimitDecision awaitVerifyLimitGate(int attemptsDone) {
+        while (true) {
+            ping();
+            System.out.printf("%n[Verification Limit Reached: %d attempt(s) completed]%n", attemptsDone);
+            System.out.println("Choose an option:");
+            System.out.println("  c = continue with extra verification iterations (and optional feedback)");
+            System.out.println("  r = revert all file changes (each file in one action) and exit");
+            System.out.println("  k = keep current changes as-is and exit");
+            System.out.print("> ");
+
+            String input = scanner.nextLine().trim().toLowerCase(Locale.ROOT);
+            if (input.equals("r")) {
+                return new VerifyLimitDecision(VerifyLimitType.REVERT, 0, "");
+            }
+            if (input.equals("k")) {
+                return new VerifyLimitDecision(VerifyLimitType.KEEP_AND_EXIT, 0, "");
+            }
+            if (input.equals("c")) {
+                int extra = askPositiveInt("How many extra verification iterations for this stage only? (e.g., 2): ");
+                System.out.println("Optional feedback/guidance on the current generated changes (press Enter to skip):");
+                System.out.print("> ");
+                String feedback = scanner.nextLine().trim();
+                return new VerifyLimitDecision(VerifyLimitType.CONTINUE, extra, feedback);
+            }
+            System.out.println("Please enter 'c', 'r', or 'k'.");
+        }
+    }
+
+    public int awaitStepRetryIncreaseGate(String stepDescription, int currentLimit) {
+        while (true) {
+            ping();
+            System.out.printf("%n[Local Validation Limit Reached: %s (%d)]%n", stepDescription, currentLimit);
+            System.out.print("Enter a positive number of additional retries for this step only, or 'a' to abort:\n> ");
+            String input = scanner.nextLine().trim();
+
+            if (input.equalsIgnoreCase("a") || input.equals("0")) {
+                return 0;
             }
             try {
                 int extra = Integer.parseInt(input);
                 if (extra > 0) {
-                    return new VerifyLimitDecision(VerifyLimitType.CONTINUE, extra);
+                    return extra;
                 }
             } catch (NumberFormatException ignored) {
             }
-            System.out.println("Please enter 'r', 'k', or a positive integer.");
+            System.out.println("Please enter 'a' or a positive integer.");
+        }
+    }
+
+    private int askPositiveInt(String prompt) {
+        while (true) {
+            System.out.print(prompt);
+            String raw = scanner.nextLine().trim();
+            try {
+                int val = Integer.parseInt(raw);
+                if (val > 0) return val;
+            } catch (NumberFormatException ignored) {
+            }
+            System.out.println("Please enter a positive integer.");
         }
     }
 
@@ -269,7 +362,7 @@ public class InteractionController {
         while (true) {
             ping();
             System.out.printf("%n[Iteration Limit Reached: %s (%d)]%n", limitDescription, currentLimit);
-            System.out.print("Enter a positive number of additional iterations to allow, or 'c' to continue with current output:\n> ");
+            System.out.print("Enter a positive number of additional iterations for this stage only, or 'c' to continue with current output:\n> ");
             String input = scanner.nextLine().trim();
 
             if (input.equalsIgnoreCase("c") || input.equals("0")) {

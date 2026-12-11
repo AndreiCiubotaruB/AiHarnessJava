@@ -19,6 +19,7 @@ public abstract class AbstractWorkflowStage<I, O> {
     protected final WorkflowLimits limits;
     protected final Set<Path> activeTrackedFiles;
     protected final Path limitsFilePath;
+    protected int activeMaxContextSplitDepth;
 
     protected AbstractWorkflowStage(
             Path workspaceDir,
@@ -37,11 +38,16 @@ public abstract class AbstractWorkflowStage<I, O> {
         this.limits = limits;
         this.activeTrackedFiles = activeTrackedFiles;
         this.limitsFilePath = limitsFilePath;
+        this.activeMaxContextSplitDepth = limits.getMaxContextSplitDepth();
     }
 
     public abstract int getStageNumber();
 
     public abstract String getStageName();
+
+    protected int getActiveMaxContextSplitDepth() {
+        return activeMaxContextSplitDepth;
+    }
 
     protected abstract O runStageLogic(I input) throws IOException;
 
@@ -51,6 +57,7 @@ public abstract class AbstractWorkflowStage<I, O> {
             int splitDepth) throws IOException;
 
     public final O execute(I input) throws IOException {
+        this.activeMaxContextSplitDepth = limits.getMaxContextSplitDepth();
         int splitDepth = 0;
         LlamaClient.ContextLimitExceededException lastContextEx = null;
 
@@ -62,19 +69,19 @@ public abstract class AbstractWorkflowStage<I, O> {
                 return handleContextLimitExceeded(input, lastContextEx, splitDepth);
             } catch (LlamaClient.ContextLimitExceededException cle) {
                 splitDepth++;
-                if (splitDepth <= limits.getMaxContextSplitDepth()) {
+                if (splitDepth <= activeMaxContextSplitDepth) {
                     System.err.printf(
                             "%n[Stage %d: %s] Context limit exceeded (%s). Running stage-specific split recovery (depth %d/%d)...%n",
-                            getStageNumber(), getStageName(), cle.getMessage(), splitDepth, limits.getMaxContextSplitDepth());
+                            getStageNumber(), getStageName(), cle.getMessage(), splitDepth, activeMaxContextSplitDepth);
                     lastContextEx = cle;
                     continue;
                 }
                 int extra = interaction.awaitLimitIncreaseGate(
                         "Stage " + getStageNumber() + " (" + getStageName() + ") Context Split Depth",
-                        limits.getMaxContextSplitDepth());
+                        activeMaxContextSplitDepth);
                 if (extra > 0) {
-                    limits.setMaxContextSplitDepth(limits.getMaxContextSplitDepth() + extra);
-                    persistLimitsQuietly();
+                    // Stage-local only: do NOT mutate limits or limits.txt
+                    activeMaxContextSplitDepth += extra;
                     lastContextEx = cle;
                     continue;
                 }
@@ -89,9 +96,9 @@ public abstract class AbstractWorkflowStage<I, O> {
 
     protected O handleError(I input, Throwable error) throws IOException {
         if (error instanceof LlamaClient.ContextLimitExceededException cle
-                && limits.getMaxContextSplitDepth() > 0) {
+                && activeMaxContextSplitDepth > 0) {
             System.err.printf("%n[Stage %d: %s] Context limit could not be resolved within split depth %d: %s%n",
-                    getStageNumber(), getStageName(), limits.getMaxContextSplitDepth(), cle.getMessage());
+                    getStageNumber(), getStageName(), activeMaxContextSplitDepth, cle.getMessage());
         } else {
             System.err.printf("%n[Stage %d: %s - ERROR]: %s%n",
                     getStageNumber(), getStageName(),
@@ -132,14 +139,6 @@ public abstract class AbstractWorkflowStage<I, O> {
             }
         }
         return false;
-    }
-
-    protected void persistLimitsQuietly() {
-        if (limitsFilePath == null) return;
-        try {
-            limits.save(limitsFilePath);
-        } catch (IOException ignored) {
-        }
     }
 
     private int findNearestBoundary(String text, String delim, int lo, int hi, int target) {

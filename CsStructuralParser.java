@@ -75,6 +75,7 @@ public class CsStructuralParser {
         while (i < n) {
             char c = code.charAt(i);
             char next = (i + 1 < n) ? code.charAt(i + 1) : '\0';
+            char next2 = (i + 2 < n) ? code.charAt(i + 2) : '\0';
 
             if (c == '#') {
                 while (i < n && code.charAt(i) != '\n') {
@@ -99,10 +100,17 @@ public class CsStructuralParser {
                     result[i + 1] = ' ';
                     i += 2;
                 }
-            } else if (c == '@' && next == '"') {
-                result[i] = ' ';
-                result[i + 1] = ' ';
-                i += 2;
+            } else if ((c == '@' && next == '"') || ((c == '@' && next == '$' || c == '$' && next == '@') && next2 == '"')) {
+                if (c == '@' && next == '"') {
+                    result[i] = ' ';
+                    result[i + 1] = ' ';
+                    i += 2;
+                } else {
+                    result[i] = ' ';
+                    result[i + 1] = ' ';
+                    result[i + 2] = ' ';
+                    i += 3;
+                }
                 while (i < n) {
                     if (code.charAt(i) == '"' && (i + 1 < n && code.charAt(i + 1) == '"')) {
                         result[i] = ' ';
@@ -431,6 +439,7 @@ public class CsStructuralParser {
         while (i < n) {
             char c = code.charAt(i);
             char next = (i + 1 < n) ? code.charAt(i + 1) : '\0';
+            char next2 = (i + 2 < n) ? code.charAt(i + 2) : '\0';
 
             // 1. Preprocessor directives (#region, #endregion, #pragma, etc.)
             if (c == '#') {
@@ -449,13 +458,18 @@ public class CsStructuralParser {
                 }
                 if (i + 1 < n) i += 2;
             }
-            // 4. Verbatim strings (@"...")
-            else if (c == '@' && next == '"') {
-                sb.append(c).append(next);
-                i += 2;
+            // 4. Verbatim & interpolated verbatim strings (@"...", $@"...", @$"...")
+            else if ((c == '@' && next == '"') || ((c == '@' && next == '$' || c == '$' && next == '@') && next2 == '"')) {
+                if (c == '@' && next == '"') {
+                    sb.append(c).append(next);
+                    i += 2;
+                } else {
+                    sb.append(c).append(next).append(next2);
+                    i += 3;
+                }
                 while (i < n) {
                     if (code.charAt(i) == '"' && (i + 1 < n && code.charAt(i + 1) == '"')) {
-                        sb.append("\"\"\"");
+                        sb.append("\"\"");
                         i += 2;
                     } else if (code.charAt(i) == '"') {
                         sb.append('"');

@@ -312,7 +312,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                     ? mergeItemLinesDeduplicated(prev, scanned)
                     : validLines.toString().trim();
         } catch (LlamaClient.ContextLimitExceededException cle) {
-            if (depth >= limits.getMaxContextSplitDepth()) {
+            if (depth >= getActiveMaxContextSplitDepth()) {
                 throw cle;
             }
             if (prev.length() >= scanned.length() && prev.contains("\n")) {
@@ -402,7 +402,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
             }
             return new TriageResult(allRel, detailed, summaryOnly, enums);
         } catch (LlamaClient.ContextLimitExceededException cle) {
-            if (depth >= limits.getMaxContextSplitDepth()) {
+            if (depth >= getActiveMaxContextSplitDepth()) {
                 throw cle;
             }
             if (classes.size() >= 2) {
@@ -556,7 +556,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
         try {
             return scanSingleClassChunk(baseContext, chunkText);
         } catch (LlamaClient.ContextLimitExceededException cle) {
-            if (depth >= limits.getMaxContextSplitDepth()) {
+            if (depth >= getActiveMaxContextSplitDepth()) {
                 throw cle;
             }
 
@@ -796,7 +796,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
             String merged = extractBlockAfter(response, "MERGED_GUIDANCE:");
             return merged.isBlank() ? (existing + "\n" + incoming) : merged;
         } catch (LlamaClient.ContextLimitExceededException cle) {
-            if (depth >= limits.getMaxContextSplitDepth()) {
+            if (depth >= getActiveMaxContextSplitDepth()) {
                 return existing + "\n" + incoming;
             }
             if (incoming.length() >= existing.length()) {

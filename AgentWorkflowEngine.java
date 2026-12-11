@@ -52,7 +52,7 @@ public class AgentWorkflowEngine {
         Path statePath = workspaceDir.resolve(STATE_DIR);
         if (!Files.exists(statePath)) return Collections.emptyList();
         List<Integer> available = new ArrayList<>();
-        for (int stage = 1; stage <= 5; stage++) {
+        for (int stage = 1; stage <= 4; stage++) {
             if (Files.exists(getStageReceivedPath(stage))) {
                 available.add(stage);
             }
@@ -65,8 +65,7 @@ public class AgentWorkflowEngine {
             case 1 -> "Initial Stage";
             case 2 -> "Prepare Stage";
             case 3 -> "Plan Stage";
-            case 4 -> "Execute Stage";
-            case 5 -> "Verify Stage";
+            case 4 -> "Execute & Verify Stage";
             default -> "Unknown Stage";
         };
     }
@@ -74,9 +73,7 @@ public class AgentWorkflowEngine {
     public void runWorkflow(String rawInitialPrompt, WorkflowLimits limits) throws IOException {
         clearAllSavedStages();
         limits.save(getLimitsPath());
-        llamaClient.setMaxTokens(limits.getMaxTokens());
-        llamaClient.setMaxReasoningChunksNoOutput(limits.getMaxReasoningChunks());
-        summarizer.setMaxCharsForLlmSlice(limits.getMaxSummarizerSliceChars());
+        applyLimits(limits);
         saveStageReceived(1, formatKeyValueSections(Map.of(
                 "INITIAL_PROMPT", rawInitialPrompt.trim()
         )));
@@ -86,12 +83,16 @@ public class AgentWorkflowEngine {
     public void resumeWorkflow(int startStage, WorkflowLimits limits) throws IOException {
         clearSavedStagesAfter(startStage);
         limits.save(getLimitsPath());
-        llamaClient.setMaxTokens(limits.getMaxTokens());
-        llamaClient.setMaxReasoningChunksNoOutput(limits.getMaxReasoningChunks());
-        summarizer.setMaxCharsForLlmSlice(limits.getMaxSummarizerSliceChars());
+        applyLimits(limits);
         System.out.printf("Resuming from Stage %d (%s) using saved received context and saved limits...%n",
                 startStage, getStageDisplayName(startStage));
         executeFromStage(startStage, limits);
+    }
+
+    private void applyLimits(WorkflowLimits limits) {
+        llamaClient.setMaxTokens(limits.getMaxTokens());
+        llamaClient.setMaxReasoningChunksNoOutput(limits.getMaxReasoningChunks());
+        summarizer.setMaxCharsForLlmSlice(limits.getMaxSummarizerSliceChars());
     }
 
     private void executeFromStage(int startStage, WorkflowLimits limits) throws IOException {
@@ -102,14 +103,11 @@ public class AgentWorkflowEngine {
         InitialStage initialStage = new InitialStage(workspaceDir, llamaClient, thinkLoop, diffManager, interaction, limits, activeTrackedFiles, limitsPath);
         PrepareStage prepareStage = new PrepareStage(workspaceDir, llamaClient, thinkLoop, diffManager, interaction, limits, activeTrackedFiles, limitsPath);
         PlanStage planStage = new PlanStage(workspaceDir, llamaClient, thinkLoop, diffManager, interaction, limits, activeTrackedFiles, limitsPath);
-        ExecuteStage executeStage = new ExecuteStage(workspaceDir, llamaClient, thinkLoop, diffManager, interaction, limits, activeTrackedFiles, limitsPath);
-        VerifyStage verifyStage = new VerifyStage(workspaceDir, llamaClient, thinkLoop, diffManager, interaction, limits, activeTrackedFiles, limitsPath);
+        ExecuteAndVerifyStage executeAndVerifyStage = new ExecuteAndVerifyStage(workspaceDir, llamaClient, thinkLoop, diffManager, interaction, limits, activeTrackedFiles, limitsPath);
 
         String approvedUnderstanding = null;
         String relevantItemsManifest = null;
-        PlanStage.PlanResult planResult = null;
-        ExecuteStage.ExecuteResult execResult = null;
-        String verifyFeedback = "";
+        PlanStage.SharedContract approvedContract = null;
 
         Thread forcedExitHook = new Thread(() -> {
             llamaClient.cancelActiveTask();
@@ -156,139 +154,50 @@ public class AgentWorkflowEngine {
                     relevantItemsManifest = received3.getOrDefault("RELEVANT_ITEMS", "");
                 }
                 PromptLedger ledger = new PromptLedger(approvedUnderstanding);
-                planResult = planStage.execute(new PlanStage.Input(ledger, relevantItemsManifest));
+                approvedContract = planStage.execute(new PlanStage.Input(ledger, relevantItemsManifest));
 
                 Map<String, String> stage3Out = new LinkedHashMap<>();
+                stage3Out.put("APPROVED_UNDERSTANDING", approvedUnderstanding);
                 stage3Out.put("RELEVANT_ITEMS", relevantItemsManifest);
-                stage3Out.put("GENERAL_PLAN", planResult.generalPlan());
-                stage3Out.put("RAW_TARGETS", planResult.rawTargetsBlock());
-                saveStagePassed(3, formatKeyValueSections(stage3Out));
-
-                Map<String, String> stage4In = new LinkedHashMap<>(stage3Out);
-                stage4In.put("VERIFY_FEEDBACK", "");
-                saveStageReceived(4, formatKeyValueSections(stage4In));
+                stage3Out.put("EXACT_NAMES", approvedContract.exactNames());
+                stage3Out.put("CONTRACT_SUMMARY", approvedContract.summary());
+                stage3Out.put("TASKS", PlanStage.formatTasksForStorage(approvedContract.tasks()));
+                String formatted3 = formatKeyValueSections(stage3Out);
+                saveStagePassed(3, formatted3);
+                saveStageReceived(4, formatted3);
             }
 
-            if (startStage == 4) {
-                Map<String, String> received4 = loadStageSections(getStageReceivedPath(4));
-                relevantItemsManifest = received4.getOrDefault("RELEVANT_ITEMS", "");
-                String generalPlan = received4.getOrDefault("GENERAL_PLAN", "");
-                String rawTargets = received4.getOrDefault("RAW_TARGETS", "");
-                verifyFeedback = received4.getOrDefault("VERIFY_FEEDBACK", "");
-                planResult = new PlanStage.PlanResult(PlanStage.parseTargetManifest(rawTargets), generalPlan, rawTargets);
-            }
-
-            if (startStage == 5) {
-                Map<String, String> received5 = loadStageSections(getStageReceivedPath(5));
-                relevantItemsManifest = received5.getOrDefault("RELEVANT_ITEMS", "");
-                String generalPlan = received5.getOrDefault("GENERAL_PLAN", "");
-                String rawTargets = received5.getOrDefault("RAW_TARGETS", "");
-                String combinedDiffs = received5.getOrDefault("COMBINED_DIFFS", "");
-                String rawPerStepDiffs = received5.getOrDefault("PER_STEP_DIFFS", "");
-                planResult = new PlanStage.PlanResult(PlanStage.parseTargetManifest(rawTargets), generalPlan, rawTargets);
-                execResult = reconstructExecuteResult(planResult, combinedDiffs, rawPerStepDiffs);
-                activeTrackedFiles.addAll(execResult.modifiedFiles());
-            }
-
-            int maxVerifyAttempts = limits.getMaxVerifyIterations();
-            int verifyAttempt = 0;
-            boolean skipInitialExecute = (startStage == 5);
-
-            while (true) {
-                if (!skipInitialExecute) {
-                    Map<String, String> stage4Rec = new LinkedHashMap<>();
-                    stage4Rec.put("RELEVANT_ITEMS", relevantItemsManifest != null ? relevantItemsManifest : "");
-                    stage4Rec.put("GENERAL_PLAN", planResult.generalPlan());
-                    stage4Rec.put("RAW_TARGETS", planResult.rawTargetsBlock());
-                    stage4Rec.put("VERIFY_FEEDBACK", verifyFeedback);
-                    saveStageReceived(4, formatKeyValueSections(stage4Rec));
-
-                    execResult = executeStage.execute(new ExecuteStage.Input(planResult, relevantItemsManifest, verifyFeedback));
-
-                    Map<String, String> stage4Done = new LinkedHashMap<>();
-                    stage4Done.put("RELEVANT_ITEMS", relevantItemsManifest != null ? relevantItemsManifest : "");
-                    stage4Done.put("GENERAL_PLAN", planResult.generalPlan());
-                    stage4Done.put("RAW_TARGETS", planResult.rawTargetsBlock());
-                    stage4Done.put("COMBINED_DIFFS", execResult.combinedDiffs());
-                    stage4Done.put("PER_STEP_DIFFS", serializePerStepDiffs(execResult.perStepDiffs()));
-                    String formatted4Done = formatKeyValueSections(stage4Done);
-                    saveStagePassed(4, formatted4Done);
-                    saveStageReceived(5, formatted4Done);
+            if (startStage <= 4) {
+                if (approvedUnderstanding == null || relevantItemsManifest == null || approvedContract == null) {
+                    Map<String, String> received4 = loadStageSections(getStageReceivedPath(4));
+                    approvedUnderstanding = received4.getOrDefault("APPROVED_UNDERSTANDING", "");
+                    relevantItemsManifest = received4.getOrDefault("RELEVANT_ITEMS", "");
+                    String exactNames = received4.getOrDefault("EXACT_NAMES", "NONE");
+                    String contractSummary = received4.getOrDefault("CONTRACT_SUMMARY", "");
+                    String rawTasks = received4.getOrDefault("TASKS", "");
+                    List<PlanStage.PlannedTask> parsedTasks = PlanStage.parsePlannedTasks(rawTasks, 1);
+                    approvedContract = new PlanStage.SharedContract(exactNames, contractSummary, parsedTasks);
                 }
-                skipInitialExecute = false;
-                verifyAttempt++;
+                PromptLedger ledger = new PromptLedger(approvedUnderstanding);
+                ExecuteAndVerifyStage.Outcome outcome =
+                        executeAndVerifyStage.execute(new ExecuteAndVerifyStage.Input(ledger, relevantItemsManifest, approvedContract));
 
-                VerifyStage.VerifyOutcome outcome = verifyStage.execute(new VerifyStage.Input(planResult, execResult));
-
-                if (outcome.passed()) {
-                    InteractionController.printDelimiter();
-                    System.out.println("\n[STAGE 5: VERIFY PASSED]");
-                    System.out.println(outcome.summary());
-
-                    InteractionController.VerifyFinalType finalDecision = interaction.awaitVerifyFinalGate();
-                    if (finalDecision == InteractionController.VerifyFinalType.YES) {
-                        regenerateSummariesForFiles(execResult.modifiedFiles());
-                        diffManager.cleanupDiffs(execResult.modifiedFiles());
-                        Map<String, String> stage5Out = new LinkedHashMap<>();
-                        stage5Out.put("VERDICT", "PASSED");
-                        stage5Out.put("SUMMARY", outcome.summary());
-                        stage5Out.put("COMBINED_DIFFS", execResult.combinedDiffs());
-                        saveStagePassed(5, formatKeyValueSections(stage5Out));
-                        activeTrackedFiles.clear();
-                        interaction.notifyWorkflowEnded("Workflow finalized. Changes kept, temporary diffs cleaned, and summaries updated.");
-                    } else {
-                        diffManager.rollback(execResult.modifiedFiles());
-                        activeTrackedFiles.clear();
-                        interaction.notifyWorkflowEnded("All changes reverted. Exiting workflow.");
-                    }
-                    return;
-                }
-
-                InteractionController.printDelimiter();
-                System.out.printf("%n[STAGE 5: VERIFY FAILED / HIGH UNSURENESS (Attempt %d/%d)]%n",
-                        verifyAttempt, maxVerifyAttempts);
-                System.out.println("Missing or Required Fixes:\n" + outcome.missingOrFixes());
-
-                if (verifyAttempt < maxVerifyAttempts) {
-                    System.out.printf("Automatically reverting changes and retrying Execute (attempt %d/%d)...%n",
-                            verifyAttempt + 1, maxVerifyAttempts);
-                    diffManager.rollback(execResult.modifiedFiles());
+                if (outcome.finalized()) {
+                    regenerateSummariesForFiles(outcome.modifiedFiles());
+                    diffManager.cleanupDiffs(outcome.modifiedFiles());
+                    Map<String, String> stage4Out = new LinkedHashMap<>();
+                    stage4Out.put("VERDICT", "PASSED");
+                    stage4Out.put("SUMMARY", outcome.bulletSummary());
+                    stage4Out.put("COMBINED_DIFFS", outcome.combinedDiffs());
+                    saveStagePassed(4, formatKeyValueSections(stage4Out));
                     activeTrackedFiles.clear();
-                    verifyFeedback = outcome.missingOrFixes();
-                } else {
-                    InteractionController.VerifyLimitDecision limitDecision = interaction.awaitVerifyLimitGate(verifyAttempt);
-                    switch (limitDecision.type()) {
-                        case REVERT -> {
-                            diffManager.rollback(execResult.modifiedFiles());
-                            activeTrackedFiles.clear();
-                            interaction.notifyWorkflowEnded("All changes reverted. Exiting workflow.");
-                            return;
-                        }
-                        case KEEP_AND_EXIT -> {
-                            activeTrackedFiles.clear();
-                            interaction.notifyWorkflowEnded("Exiting without reverting changes.");
-                            return;
-                        }
-                        case CONTINUE -> {
-                            maxVerifyAttempts += limitDecision.extraIterations();
-                            limits.setMaxVerifyIterations(maxVerifyAttempts);
-                            limits.save(limitsPath);
-                            diffManager.rollback(execResult.modifiedFiles());
-                            activeTrackedFiles.clear();
-                            verifyFeedback = outcome.missingOrFixes();
-                            System.out.printf("Reverted changes. Continuing Execute/Verify loop for %d additional attempt(s)...%n",
-                                    limitDecision.extraIterations());
-                        }
-                    }
+                    interaction.notifyWorkflowEnded("Workflow finalized. Changes kept, temporary diffs cleaned, and summaries updated.");
                 }
             }
         } catch (AbstractWorkflowStage.StageAbortException sae) {
             return;
         } catch (Throwable t) {
             Set<Path> trackedFiles = new LinkedHashSet<>(activeTrackedFiles);
-            if (execResult != null && execResult.modifiedFiles() != null) {
-                trackedFiles.addAll(execResult.modifiedFiles());
-            }
             if (!trackedFiles.isEmpty() && hasActiveDiffs(trackedFiles)) {
                 String errMsg = (t.getMessage() != null && !t.getMessage().isBlank())
                         ? t.getMessage()
@@ -330,47 +239,6 @@ public class AgentWorkflowEngine {
                 summarizer.summarizeFile(csFile);
             }
         }
-    }
-
-    private String serializePerStepDiffs(Map<Integer, String> perStepDiffs) {
-        StringBuilder sb = new StringBuilder();
-        for (var entry : perStepDiffs.entrySet()) {
-            sb.append("<<<STEP_DIFF:").append(entry.getKey()).append(">>>\n")
-              .append(entry.getValue() == null ? "" : entry.getValue())
-              .append("\n<<<END_STEP_DIFF>>>\n\n");
-        }
-        return sb.toString().trim();
-    }
-
-    private Map<Integer, String> deserializePerStepDiffs(String raw) {
-        Map<Integer, String> map = new LinkedHashMap<>();
-        if (raw == null || raw.isBlank()) return map;
-        Pattern p = Pattern.compile("(?s)<<<STEP_DIFF:(\\d+)>>>\\r?\\n(.*?)\\r?\\n<<<END_STEP_DIFF>>>");
-        Matcher m = p.matcher(raw);
-        while (m.find()) {
-            map.put(Integer.parseInt(m.group(1)), m.group(2).trim());
-        }
-        return map;
-    }
-
-    private ExecuteStage.ExecuteResult reconstructExecuteResult(
-            PlanStage.PlanResult planResult, String combinedDiffs, String rawPerStepDiffs) throws IOException {
-        Set<Path> modifiedFiles = new LinkedHashSet<>();
-        for (DiffAndPatchManager.PlanStep s : planResult.steps()) {
-            modifiedFiles.add(workspaceDir.resolve(s.file).toAbsolutePath().normalize());
-        }
-        Map<Path, String> perFileDiffs = ExecuteStage.parsePerFileDiffsFromCombined(workspaceDir, combinedDiffs);
-        modifiedFiles.addAll(perFileDiffs.keySet());
-
-        for (var entry : perFileDiffs.entrySet()) {
-            Path diffPath = diffManager.getDiffPath(entry.getKey());
-            if (!Files.exists(diffPath)) {
-                Files.createDirectories(diffPath.getParent());
-                Files.writeString(diffPath, entry.getValue() + "\n", StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
-            }
-        }
-        Map<Integer, String> perStepDiffs = deserializePerStepDiffs(rawPerStepDiffs);
-        return new ExecuteStage.ExecuteResult(modifiedFiles, perFileDiffs, perStepDiffs, combinedDiffs);
     }
 
     private Path getStageReceivedPath(int stage) {

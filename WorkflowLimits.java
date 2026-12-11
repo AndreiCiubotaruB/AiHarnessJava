@@ -6,18 +6,20 @@ public class WorkflowLimits {
 
     private int maxThinkSteps = 3;
     private int maxVerifyIterations = 3;
-    private int maxPlanInspections = 8;
-    private int maxPlanValidationRetries = 3;
     private int maxContextSplitDepth = 4;
-    private int maxTokens = 24000;
+    private int maxTokens = 15000;
     private int maxSummaryChunkChars = 10000;
     private int maxSummarizerSliceChars = 12000;
     private int maxAccumulatedThoughtChars = 3500;
-    private int maxInspectionNotesChars = 4500;
     private int maxInspectChunkLines = 120;
     private int maxExecuteReadOnlyPaddingLines = 5;
     private int maxVerifyChunkChars = 9000;
     private int maxReasoningChunks = 3500;
+    private int maxLandmarksPerChunk = 40;
+    private int maxSectionAnchorChunkChars = 3000;
+    private int maxReferenceContextChars = 3500;
+    private int maxDepSnippetLines = 30;
+    private int maxFeedbackContextChars = 2500;
 
     public static WorkflowLimits defaults(int defaultMaxTokens) {
         WorkflowLimits limits = new WorkflowLimits();
@@ -30,12 +32,6 @@ public class WorkflowLimits {
 
     public int getMaxVerifyIterations() { return maxVerifyIterations; }
     public void setMaxVerifyIterations(int v) { this.maxVerifyIterations = Math.max(1, v); }
-
-    public int getMaxPlanInspections() { return maxPlanInspections; }
-    public void setMaxPlanInspections(int v) { this.maxPlanInspections = Math.max(1, v); }
-
-    public int getMaxPlanValidationRetries() { return maxPlanValidationRetries; }
-    public void setMaxPlanValidationRetries(int v) { this.maxPlanValidationRetries = Math.max(1, v); }
 
     public int getMaxContextSplitDepth() { return maxContextSplitDepth; }
     public void setMaxContextSplitDepth(int v) { this.maxContextSplitDepth = Math.max(1, v); }
@@ -52,9 +48,6 @@ public class WorkflowLimits {
     public int getMaxAccumulatedThoughtChars() { return maxAccumulatedThoughtChars; }
     public void setMaxAccumulatedThoughtChars(int v) { this.maxAccumulatedThoughtChars = Math.max(1, v); }
 
-    public int getMaxInspectionNotesChars() { return maxInspectionNotesChars; }
-    public void setMaxInspectionNotesChars(int v) { this.maxInspectionNotesChars = Math.max(1, v); }
-
     public int getMaxInspectChunkLines() { return maxInspectChunkLines; }
     public void setMaxInspectChunkLines(int v) { this.maxInspectChunkLines = Math.max(1, v); }
 
@@ -67,6 +60,21 @@ public class WorkflowLimits {
     public int getMaxReasoningChunks() { return maxReasoningChunks; }
     public void setMaxReasoningChunks(int v) { this.maxReasoningChunks = Math.max(0, v); }
 
+    public int getMaxLandmarksPerChunk() { return maxLandmarksPerChunk; }
+    public void setMaxLandmarksPerChunk(int v) { this.maxLandmarksPerChunk = Math.max(6, v); }
+
+    public int getMaxSectionAnchorChunkChars() { return maxSectionAnchorChunkChars; }
+    public void setMaxSectionAnchorChunkChars(int v) { this.maxSectionAnchorChunkChars = Math.max(600, v); }
+
+    public int getMaxReferenceContextChars() { return maxReferenceContextChars; }
+    public void setMaxReferenceContextChars(int v) { this.maxReferenceContextChars = Math.max(800, v); }
+
+    public int getMaxDepSnippetLines() { return maxDepSnippetLines; }
+    public void setMaxDepSnippetLines(int v) { this.maxDepSnippetLines = Math.max(5, v); }
+
+    public int getMaxFeedbackContextChars() { return maxFeedbackContextChars; }
+    public void setMaxFeedbackContextChars(int v) { this.maxFeedbackContextChars = Math.max(600, v); }
+
     public void save(Path file) throws IOException {
         if (file.getParent() != null) {
             Files.createDirectories(file.getParent());
@@ -74,18 +82,20 @@ public class WorkflowLimits {
         String content = String.join("\n",
                 "maxThinkSteps=" + maxThinkSteps,
                 "maxVerifyIterations=" + maxVerifyIterations,
-                "maxPlanInspections=" + maxPlanInspections,
-                "maxPlanValidationRetries=" + maxPlanValidationRetries,
                 "maxContextSplitDepth=" + maxContextSplitDepth,
                 "maxTokens=" + maxTokens,
                 "maxSummaryChunkChars=" + maxSummaryChunkChars,
                 "maxSummarizerSliceChars=" + maxSummarizerSliceChars,
                 "maxAccumulatedThoughtChars=" + maxAccumulatedThoughtChars,
-                "maxInspectionNotesChars=" + maxInspectionNotesChars,
                 "maxInspectChunkLines=" + maxInspectChunkLines,
                 "maxExecuteReadOnlyPaddingLines=" + maxExecuteReadOnlyPaddingLines,
                 "maxVerifyChunkChars=" + maxVerifyChunkChars,
-                "maxReasoningChunks=" + maxReasoningChunks
+                "maxReasoningChunks=" + maxReasoningChunks,
+                "maxLandmarksPerChunk=" + maxLandmarksPerChunk, 
+                "maxSectionAnchorChunkChars=" + maxSectionAnchorChunkChars,
+                "maxReferenceContextChars=" + maxReferenceContextChars,
+                "maxDepSnippetLines=" + maxDepSnippetLines,
+                "maxFeedbackContextChars=" + maxFeedbackContextChars
         ) + "\n";
         Files.writeString(file, content, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
     }
@@ -105,18 +115,20 @@ public class WorkflowLimits {
                 switch (key) {
                     case "maxThinkSteps" -> limits.setMaxThinkSteps(val);
                     case "maxVerifyIterations" -> limits.setMaxVerifyIterations(val);
-                    case "maxPlanInspections" -> limits.setMaxPlanInspections(val);
-                    case "maxPlanValidationRetries" -> limits.setMaxPlanValidationRetries(val);
                     case "maxContextSplitDepth" -> limits.setMaxContextSplitDepth(val);
                     case "maxTokens" -> limits.setMaxTokens(val);
                     case "maxSummaryChunkChars", "summaryChunkChars" -> limits.setMaxSummaryChunkChars(val);
                     case "maxSummarizerSliceChars", "summarizerSliceChars" -> limits.setMaxSummarizerSliceChars(val);
                     case "maxAccumulatedThoughtChars" -> limits.setMaxAccumulatedThoughtChars(val);
-                    case "maxInspectionNotesChars" -> limits.setMaxInspectionNotesChars(val);
                     case "maxInspectChunkLines", "inspectLineChunkSize" -> limits.setMaxInspectChunkLines(val);
                     case "maxExecuteReadOnlyPaddingLines", "executeReadOnlyPaddingLines" -> limits.setMaxExecuteReadOnlyPaddingLines(val);
                     case "maxVerifyChunkChars", "verifyChunkChars" -> limits.setMaxVerifyChunkChars(val);
                     case "maxReasoningChunks" -> limits.setMaxReasoningChunks(val);
+                    case "maxLandmarksPerChunk"       -> limits.setMaxLandmarksPerChunk(val);
+                    case "maxSectionAnchorChunkChars" -> limits.setMaxSectionAnchorChunkChars(val);
+                    case "maxReferenceContextChars"   -> limits.setMaxReferenceContextChars(val);
+                    case "maxDepSnippetLines"         -> limits.setMaxDepSnippetLines(val);
+                    case "maxFeedbackContextChars"    -> limits.setMaxFeedbackContextChars(val);
                     default -> { }
                 }
             } catch (NumberFormatException ignored) {
@@ -127,24 +139,26 @@ public class WorkflowLimits {
 
     public String formatSummary() {
         return String.format(
-                "  - Max Think/Step Retries:            %d%n" +
-                "  - Max Execute/Verify Loops:          %d%n" +
-                "  - Max Plan Inspections:              %d%n" +
-                "  - Max Plan Validation Retries:       %d%n" +
-                "  - Max Context Split Depth:           %d%n" +
-                "  - LLM Max Tokens per Request:        %d%n" +
-                "  - Max Summary Chunk Size (chars):    %d%n" +
-                "  - Max Summarizer Code Slice (chars): %d%n" +
-                "  - Max Accumulated Thoughts (chars):  %d%n" +
-                "  - Max Plan Notes Buffer (chars):     %d%n" +
-                "  - Max Plan Inspect Chunk (lines):    %d%n" +
-                "  - Max Execute Padding (lines):       %d%n" +
-                "  - Max Verify Chunk Size (chars):     %d%n" + 
-                "  - Max Reasoning Chunks (0=off):      %d",
-                maxThinkSteps, maxVerifyIterations, maxPlanInspections,
-                maxPlanValidationRetries, maxContextSplitDepth, maxTokens,
+                "  - Max Think/Step Retries:                    %d%n" +
+                "  - Max Execute/Verify Loops:                  %d%n" +
+                "  - Max Context Split Depth:                   %d%n" +
+                "  - LLM Max Tokens per Request:                %d%n" +
+                "  - Max Summary Chunk Size (chars):            %d%n" +
+                "  - Max Summarizer Code Slice (chars):         %d%n" +
+                "  - Max Accumulated Thoughts (chars):          %d%n" +
+                "  - Max Execute Code Slice (lines):            %d%n" +
+                "  - Max Execute Padding (lines):               %d%n" +
+                "  - Max Verify Diff Chunk (chars):             %d%n" +
+                "  - Max Reasoning Chunks (0=off):              %d%n" + 
+                "  - Max Landmarks Per Chunk (lines):           %d%n" +
+                "  - Max Section Anchor Chunk Chars (chars):    %d%n" +
+                "  - Max Reference Context Chars (chars):       %d%n" +
+                "  - Max Dep Snippet Lines (lines):             %d%n" +
+                "  - Max Feedback Context Chars (chars):        %d",
+                maxThinkSteps, maxVerifyIterations, maxContextSplitDepth, maxTokens,
                 maxSummaryChunkChars, maxSummarizerSliceChars, maxAccumulatedThoughtChars,
-                maxInspectionNotesChars, maxInspectChunkLines, maxExecuteReadOnlyPaddingLines,
-                maxVerifyChunkChars, maxReasoningChunks);
+                maxInspectChunkLines, maxExecuteReadOnlyPaddingLines,
+                maxVerifyChunkChars, maxReasoningChunks, maxLandmarksPerChunk, maxSectionAnchorChunkChars,
+                maxReferenceContextChars, maxDepSnippetLines, maxFeedbackContextChars);
     }
 }

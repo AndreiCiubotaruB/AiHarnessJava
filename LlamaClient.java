@@ -9,7 +9,7 @@ import java.util.regex.Pattern;
 
 public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
 
-    private static final int DEFAULT_REASONING_BUDGET = parseEnvInt("LLAMA_REASONING_BUDGET", 2048);
+    private static final Integer OPTIONAL_REASONING_BUDGET = parseOptionalPositiveEnvInt("LLAMA_REASONING_BUDGET");
 
     private int maxReasoningChunksNoOutput = parseEnvInt("LLAMA_MAX_REASONING_CHUNKS", 3500);
 
@@ -25,11 +25,23 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
         String env = System.getenv(envName);
         if (env != null && !env.isBlank()) {
             try {
-                return Math.max(1, Integer.parseInt(env.trim()));
+                return Math.max(0, Integer.parseInt(env.trim()));
             } catch (NumberFormatException ignored) {
             }
         }
         return fallback;
+    }
+
+    private static Integer parseOptionalPositiveEnvInt(String envName) {
+        String env = System.getenv(envName);
+        if (env != null && !env.isBlank()) {
+            try {
+                int parsed = Integer.parseInt(env.trim());
+                return parsed > 0 ? parsed : null;
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return null;
     }
 
     private static final int DEFAULT_MAX_TOKENS = 15000;
@@ -199,11 +211,7 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
             }
             String left = summarizeInternalContextRecursive(label + " [Part 1/2]", halves.get(0), depth + 1, maxSplitDepth);
             String right = summarizeInternalContextRecursive(label + " [Part 2/2]", halves.get(1), depth + 1, maxSplitDepth);
-            String merged = (left.trim() + "\n" + right.trim()).trim();
-            if (merged.length() < content.length() && !wouldExceedContextBudget(system, "=== " + label + " ===\n" + merged, 1024)) {
-                return merged;
-            }
-            return merged;
+            return (left.trim() + "\n" + right.trim()).trim();
         }
     }
 
@@ -268,13 +276,13 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
     }
 
     public String chatCompletionNoThink(String systemPrompt, String userPrompt) {
-        String raw = chatCompletionInternal(systemPrompt, userPrompt, this.maxTokens, 0.0, 0.0, 0.0, 1.03, false);
+        String raw = chatCompletionInternal(systemPrompt, userPrompt, this.maxTokens, 0.0, 0.0, 0.0, 1.00, false);
         return stripThinkBlocks(raw);
     }
 
     public String chatCompletionNoThink(String systemPrompt, String userPrompt, int customMaxTokens) {
         int capped = Math.max(1, Math.min(customMaxTokens, this.maxTokens));
-        String raw = chatCompletionInternal(systemPrompt, userPrompt, capped, 0.0, 0.0, 0.0, 1.03, false);
+        String raw = chatCompletionInternal(systemPrompt, userPrompt, capped, 0.0, 0.0, 0.0, 1.00, false);
         return stripThinkBlocks(raw);
     }
 
@@ -341,6 +349,17 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
                         statusCode, attempt, MAX_HTTP_RETRIES, errorBody);
 
             } catch (ReasoningRunawayException rre) {
+                // Close runaway connection and free the server slot BEFORE issuing the fallback call
+                activeConnection.compareAndSet(conn, null);
+                if (conn != null) {
+                    try {
+                        conn.disconnect();
+                    } catch (Exception ignored) {
+                    }
+                    conn = null;
+                }
+                clearLlamaCache(true);
+
                 if (enableThinking) {
                     System.err.printf("%n[LlamaClient] %s Retrying once with enable_thinking=false (no context split)...%n",
                             rre.getMessage());
@@ -390,8 +409,9 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
         StringBuilder contentBuilder = new StringBuilder();
         StringBuilder reasoningBuilder = new StringBuilder();
         boolean hitLengthLimit = false;
+        boolean inInlineThink = false;
         int reasoningChunks = 0;
-        int contentChunks = 0;
+        int visibleContentChunks = 0;
         long startMs = System.currentTimeMillis();
 
         try (BufferedReader reader = new BufferedReader(
@@ -417,7 +437,23 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
                 String deltaContent = extractJsonStringField(data, "\"content\"");
                 if (deltaContent != null && !deltaContent.isEmpty()) {
                     contentBuilder.append(deltaContent);
-                    contentChunks++;
+                    String soFar = contentBuilder.toString();
+                    int lastOpen = soFar.lastIndexOf("<think>");
+                    int lastClose = soFar.lastIndexOf("</think>");
+                    inInlineThink = (lastOpen != -1 && lastOpen > lastClose);
+
+                    if (inInlineThink) {
+                        reasoningChunks++;
+                        if (reasoningChunks % 100 == 0) {
+                            System.out.print(".");
+                            System.out.flush();
+                        }
+                    } else {
+                        String strippedSoFar = stripThinkBlocks(soFar);
+                        if (!strippedSoFar.isEmpty()) {
+                            visibleContentChunks++;
+                        }
+                    }
                 }
 
                 String deltaReasoning = extractJsonStringField(data, "\"reasoning_content\"");
@@ -428,11 +464,16 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
                         System.out.print(".");
                         System.out.flush();
                     }
-                    if (enableThinking && contentChunks == 0 && maxReasoningChunksNoOutput > 0 && reasoningChunks >= maxReasoningChunksNoOutput) {
-                        System.out.println();
-                        throw new ReasoningRunawayException(
-                                "Reasoning runaway aborted at " + reasoningChunks + " reasoning chunks with 0 output chunks.");
-                    }                }
+                }
+
+                if (enableThinking
+                        && visibleContentChunks == 0
+                        && maxReasoningChunksNoOutput > 0
+                        && reasoningChunks >= maxReasoningChunksNoOutput) {
+                    System.out.println();
+                    throw new ReasoningRunawayException(
+                            "Reasoning runaway aborted at " + reasoningChunks + " reasoning chunks with 0 output chunks.");
+                }
             }
         }
 
@@ -441,10 +482,10 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
             System.out.println();
         }
         System.out.printf("[LlamaClient] Completed in %ds (reasoning chunks: %d, output chunks: %d)%n",
-                elapsedSec, reasoningChunks, contentChunks);
+                elapsedSec, reasoningChunks, visibleContentChunks);
 
         if (hitLengthLimit) {
-            if (enableThinking && contentChunks == 0 && reasoningChunks > 0) {
+            if (enableThinking && visibleContentChunks == 0 && (reasoningChunks > 0 || inInlineThink)) {
                 throw new ReasoningRunawayException(
                         "Hit token limit inside reasoning (" + reasoningChunks + " reasoning chunks, 0 output chunks).");
             }
@@ -479,8 +520,8 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
             boolean stream) {
         String sysEscaped = escapeJson(systemPrompt);
         String usrEscaped = escapeJson(userPrompt);
-        String reasoningBudgetLine = enableThinking
-                ? String.format(Locale.US, "  \"reasoning_budget\": %d,\n", DEFAULT_REASONING_BUDGET)
+        String reasoningBudgetLine = (enableThinking && OPTIONAL_REASONING_BUDGET != null)
+                ? String.format(Locale.US, "  \"reasoning_budget\": %d,\n", OPTIONAL_REASONING_BUDGET)
                 : "";
 
         return String.format(Locale.US, """
@@ -556,6 +597,10 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
         int closingThinkIdx = cleaned.lastIndexOf("</think>");
         if (closingThinkIdx != -1) {
             cleaned = cleaned.substring(closingThinkIdx + "</think>".length());
+        }
+        int unclosedThinkIdx = cleaned.indexOf("<think>");
+        if (unclosedThinkIdx != -1) {
+            cleaned = cleaned.substring(0, unclosedThinkIdx);
         }
         return cleaned.trim();
     }

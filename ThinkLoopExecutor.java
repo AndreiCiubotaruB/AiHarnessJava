@@ -1,4 +1,3 @@
-import java.io.IOException;
 import java.nio.file.Path;
 
 public class ThinkLoopExecutor {
@@ -6,7 +5,6 @@ public class ThinkLoopExecutor {
     private final LlamaClient llamaClient;
     private final WorkflowLimits limits;
     private final InteractionController interaction;
-    private final Path limitsFilePath;
 
     public ThinkLoopExecutor(LlamaClient llamaClient, WorkflowLimits limits) {
         this(llamaClient, limits, null, null);
@@ -20,7 +18,6 @@ public class ThinkLoopExecutor {
         this.llamaClient = llamaClient;
         this.limits = limits;
         this.interaction = interaction;
-        this.limitsFilePath = limitsFilePath;
     }
 
     public String executeLoop(String systemPrompt, String initialContext, int maxSteps) {
@@ -90,9 +87,8 @@ public class ThinkLoopExecutor {
                     if (allowLimitPrompt && interaction != null) {
                         int extra = interaction.awaitLimitIncreaseGate("Think Loop Steps", effectiveSteps);
                         if (extra > 0) {
+                            // Stage-local only: do NOT mutate limits or limits.txt
                             effectiveSteps += extra;
-                            limits.setMaxThinkSteps(Math.max(limits.getMaxThinkSteps(), effectiveSteps));
-                            persistLimitsQuietly();
                         } else {
                             System.out.println("  [Think Loop] Continuing with current output.");
                             return response;
@@ -138,14 +134,6 @@ public class ThinkLoopExecutor {
         );
         accumulatedThoughts.setLength(0);
         accumulatedThoughts.append(condensed).append("\n");
-    }
-
-    private void persistLimitsQuietly() {
-        if (limitsFilePath == null) return;
-        try {
-            limits.save(limitsFilePath);
-        } catch (IOException ignored) {
-        }
     }
 
     private String extractThought(String response) {
