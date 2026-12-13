@@ -70,6 +70,12 @@ public class DiffAndPatchManager {
     private record DiffEntry(String op, int oldIdxBefore, int newIdxBefore) {}
     private record FileFormat(boolean hasBom, String lineSeparator) {}
     private record OriginalSnapshot(boolean existed, List<String> lines, FileFormat format) {}
+    private record RollbackSimulation(
+            boolean fileExistsInRebuilt,
+            List<String> rebuiltLines,
+            List<AppliedStepRecord> keptHistory,
+            Set<Integer> actuallyRemoved,
+            Map<Integer, LiveLineSpan> keptSpans) {}
 
     private final Map<Path, OriginalSnapshot> originalSnapshots = new LinkedHashMap<>();
     private final Map<Path, List<AppliedStepRecord>> appliedHistory = new LinkedHashMap<>();
@@ -153,6 +159,110 @@ public class DiffAndPatchManager {
             nums.add(r.stepNumber());
         }
         return nums;
+    }
+
+    /**
+     * Deterministically computes the exact current 1-based live line span owned by {@code stepNumber}
+     * on disk by replaying {@code appliedHistory} onto {@code originalSnapshots} (0 LLM calls).
+     */
+    public Optional<LiveLineSpan> getLiveSpanOfAppliedStep(Path csFile, int stepNumber) {
+        if (csFile == null || stepNumber <= 0) {
+            return Optional.empty();
+        }
+        Path normalized = csFile.toAbsolutePath().normalize();
+        OriginalSnapshot snapshot = originalSnapshots.get(normalized);
+        List<AppliedStepRecord> history = appliedHistory.get(normalized);
+        if (snapshot == null || history == null || history.isEmpty()) {
+            return Optional.empty();
+        }
+
+        List<Integer> lineOwners = new ArrayList<>(snapshot.existed() ? snapshot.lines().size() : 0);
+        if (snapshot.existed()) {
+            for (int i = 0; i < snapshot.lines().size(); i++) {
+                lineOwners.add(-1);
+            }
+        }
+
+        for (AppliedStepRecord rec : history) {
+            int newCount = rec.generatedLines().size();
+            List<Integer> owned = Collections.nCopies(newCount, rec.stepNumber());
+            if (rec.actionType() == ActionType.CREATE_FILE) {
+                lineOwners = new ArrayList<>(owned);
+            } else if (rec.actionType() == ActionType.INSERT_BEFORE) {
+                int insertIdx = Math.max(0, Math.min(rec.startLine() - 1, lineOwners.size()));
+                lineOwners.addAll(insertIdx, owned);
+            } else if (rec.actionType() == ActionType.INSERT_AFTER) {
+                int insertIdx = Math.max(0, Math.min(rec.endLine(), lineOwners.size()));
+                lineOwners.addAll(insertIdx, owned);
+            } else {
+                int startIdx = Math.max(0, Math.min(rec.startLine() - 1, lineOwners.size()));
+                int endIdx = Math.max(startIdx - 1, Math.min(rec.endLine() - 1, lineOwners.size() - 1));
+                if (endIdx >= startIdx) {
+                    lineOwners.subList(startIdx, endIdx + 1).clear();
+                }
+                lineOwners.addAll(startIdx, owned);
+            }
+        }
+
+        int firstIdx = -1;
+        int lastIdx = -1;
+        for (int i = 0; i < lineOwners.size(); i++) {
+            if (lineOwners.get(i) == stepNumber) {
+                if (firstIdx == -1) firstIdx = i;
+                lastIdx = i;
+            }
+        }
+        if (firstIdx == -1) {
+            return Optional.empty();
+        }
+        return Optional.of(new LiveLineSpan(firstIdx + 1, lastIdx + 1));
+    }
+
+    /**
+     * Undoes ONLY the most recently applied patch record on {@code csFile} when it belongs to
+     * {@code expectedStepNumber}, replaying the remaining history cleanly from {@code originalSnapshots}
+     * (0 LLM calls, preserves all other steps and any earlier accepted records for the same step).
+     */
+    public boolean popLastAppliedRecord(Path csFile, int expectedStepNumber) throws IOException {
+        if (csFile == null) return false;
+        Path normalized = csFile.toAbsolutePath().normalize();
+        OriginalSnapshot snapshot = originalSnapshots.get(normalized);
+        List<AppliedStepRecord> history = appliedHistory.get(normalized);
+        if (snapshot == null || history == null || history.isEmpty()) {
+            return false;
+        }
+        AppliedStepRecord last = history.get(history.size() - 1);
+        if (last.stepNumber() != expectedStepNumber) {
+            return false;
+        }
+
+        List<AppliedStepRecord> remaining = new ArrayList<>(history.subList(0, history.size() - 1));
+        boolean fileExists = snapshot.existed();
+        List<String> rebuiltLines = fileExists ? new ArrayList<>(snapshot.lines()) : new ArrayList<>();
+
+        for (AppliedStepRecord rec : remaining) {
+            if (rec.actionType() == ActionType.CREATE_FILE) {
+                rebuiltLines = new ArrayList<>(rec.generatedLines());
+                fileExists = true;
+            } else if (rec.actionType() == ActionType.INSERT_BEFORE) {
+                int insertIdx = Math.max(0, Math.min(rec.startLine() - 1, rebuiltLines.size()));
+                rebuiltLines.addAll(insertIdx, rec.generatedLines());
+            } else if (rec.actionType() == ActionType.INSERT_AFTER) {
+                int insertIdx = Math.max(0, Math.min(rec.endLine(), rebuiltLines.size()));
+                rebuiltLines.addAll(insertIdx, rec.generatedLines());
+            } else {
+                int startIdx = Math.max(0, Math.min(rec.startLine() - 1, rebuiltLines.size()));
+                int endIdx = Math.max(startIdx - 1, Math.min(rec.endLine() - 1, rebuiltLines.size() - 1));
+                if (endIdx >= startIdx) {
+                    rebuiltLines.subList(startIdx, endIdx + 1).clear();
+                }
+                rebuiltLines.addAll(startIdx, rec.generatedLines());
+            }
+        }
+
+        writeRebuiltStateToDisk(normalized, snapshot, fileExists, rebuiltLines);
+        appliedHistory.put(normalized, remaining);
+        return true;
     }
 
     /**
@@ -270,16 +380,54 @@ public class DiffAndPatchManager {
         System.out.println("Rollback complete: Restored each modified file to its exact pre-Execute state in one action.");
     }
 
+    /**
+     * Read-only 0-LLM dry-run of {@link #rollbackFileRemovingSteps(Path, Set)}: predicts exactly which
+     * steps would be removed (including any same-file anchor/overlap cascades) without writing to disk
+     * or mutating {@code appliedHistory}.
+     */
+    public SelectiveRollbackResult previewRollbackFileRemovingSteps(Path csFile, Set<Integer> stepsToRemove) {
+        if (csFile == null || stepsToRemove == null || stepsToRemove.isEmpty()) {
+            return new SelectiveRollbackResult(Collections.emptySet(), Collections.emptyMap());
+        }
+        Path normalized = csFile.toAbsolutePath().normalize();
+        RollbackSimulation sim = simulateRollbackRemovingSteps(normalized, stepsToRemove);
+        if (sim == null) {
+            return new SelectiveRollbackResult(Collections.emptySet(), Collections.emptyMap());
+        }
+        return new SelectiveRollbackResult(sim.actuallyRemoved(), sim.keptSpans());
+    }
+
     public SelectiveRollbackResult rollbackFileRemovingSteps(Path csFile, Set<Integer> stepsToRemove) throws IOException {
+        if (csFile == null || stepsToRemove == null || stepsToRemove.isEmpty()) {
+            return new SelectiveRollbackResult(Collections.emptySet(), Collections.emptyMap());
+        }
         Path normalized = csFile.toAbsolutePath().normalize();
         OriginalSnapshot snapshot = originalSnapshots.get(normalized);
-        if (snapshot == null || stepsToRemove == null || stepsToRemove.isEmpty()) {
+        RollbackSimulation sim = simulateRollbackRemovingSteps(normalized, stepsToRemove);
+        if (snapshot == null || sim == null) {
             return new SelectiveRollbackResult(Collections.emptySet(), Collections.emptyMap());
+        }
+
+        if (sim.actuallyRemoved().isEmpty()) {
+            return new SelectiveRollbackResult(Collections.emptySet(), sim.keptSpans());
+        }
+
+        writeRebuiltStateToDisk(normalized, snapshot, sim.fileExistsInRebuilt(), sim.rebuiltLines());
+        appliedHistory.put(normalized, sim.keptHistory());
+        System.out.printf("  [Selective Rollback] %s: reverted step(s) %s; preserved %d passing step record(s) untouched (0 LLM calls).%n",
+                normalized.getFileName(), sim.actuallyRemoved(), sim.keptHistory().size());
+        return new SelectiveRollbackResult(sim.actuallyRemoved(), sim.keptSpans());
+    }
+
+    private RollbackSimulation simulateRollbackRemovingSteps(Path normalized, Set<Integer> stepsToRemove) {
+        OriginalSnapshot snapshot = originalSnapshots.get(normalized);
+        if (snapshot == null || stepsToRemove == null || stepsToRemove.isEmpty()) {
+            return null;
         }
 
         List<AppliedStepRecord> history = appliedHistory.getOrDefault(normalized, Collections.emptyList());
         if (history.isEmpty()) {
-            return new SelectiveRollbackResult(Collections.emptySet(), Collections.emptyMap());
+            return null;
         }
 
         List<String> rebuiltLines = snapshot.existed()
@@ -460,10 +608,14 @@ public class DiffAndPatchManager {
             }
         }
 
-        if (actuallyRemoved.isEmpty()) {
-            return new SelectiveRollbackResult(Collections.emptySet(), keptSpans);
-        }
+        return new RollbackSimulation(fileExistsInRebuilt, rebuiltLines, keptHistory, actuallyRemoved, keptSpans);
+    }
 
+    private void writeRebuiltStateToDisk(
+            Path normalized,
+            OriginalSnapshot snapshot,
+            boolean fileExistsInRebuilt,
+            List<String> rebuiltLines) throws IOException {
         Path diffPath = getDiffPath(normalized);
         if (!fileExistsInRebuilt) {
             Files.deleteIfExists(normalized);
@@ -490,11 +642,6 @@ public class DiffAndPatchManager {
                         StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
             }
         }
-
-        appliedHistory.put(normalized, keptHistory);
-        System.out.printf("  [Selective Rollback] %s: reverted step(s) %s; preserved %d passing step(s) untouched (0 LLM calls).%n",
-                normalized.getFileName(), actuallyRemoved, keptHistory.size());
-        return new SelectiveRollbackResult(actuallyRemoved, keptSpans);
     }
 
     private void replaceOriginRangeWithMarkers(
@@ -889,10 +1036,6 @@ public class DiffAndPatchManager {
     // LOSSLESS LANDMARK EXTRACTION, LANDMARK CHUNKING & CODE CHUNKING (0 LLM)
     // =========================================================================
 
-    /**
-     * Extracts ALL meaningful {@code LINE <n> :: <verbatim code>} section landmarks inside
-     * {@code startLine..endLine} without dropping middle entries (excludes bare '{' and '}').
-     */
     public static List<String> extractAllSectionLandmarks(Path csFile, int startLine, int endLine) {
         List<String> landmarks = new ArrayList<>();
         if (csFile == null || !Files.exists(csFile)) return landmarks;
@@ -961,10 +1104,6 @@ public class DiffAndPatchManager {
         return idx + 1;
     }
 
-    /**
-     * Splits a landmark list losslessly into ordered chunks bounded by both
-     * {@code maxPerChunk} and {@code maxChars} (never omits entries).
-     */
     public static List<List<String>> chunkLandmarks(List<String> landmarks, int maxPerChunk, int maxChars) {
         List<List<String>> chunks = new ArrayList<>();
         if (landmarks == null || landmarks.isEmpty()) return chunks;
@@ -990,11 +1129,6 @@ public class DiffAndPatchManager {
         return chunks;
     }
 
-    /**
-     * Losslessly splits an oversized 1-based line range into contiguous chunks of at most
-     * {@code maxChunkLines} lines each, preferring clean statement/block boundaries (blank lines,
-     * ';', '}', or '#region') in the final 25% of each chunk so expressions are not cut mid-line.
-     */
     public static List<LiveLineSpan> splitLineRangeIntoCodeChunks(
             Path csFile, int startLine, int endLine, int maxChunkLines) {
         List<LiveLineSpan> chunks = new ArrayList<>();
@@ -1031,10 +1165,6 @@ public class DiffAndPatchManager {
         return chunks;
     }
 
-    /**
-     * Scans the given workspace `.cs` files via {@link CsStructuralParser} (with comments and
-     * strings masked) to map each symbol/variable name to every method that references it.
-     */
     public static Map<String, List<String>> scanSymbolUsagesInWorkspace(
             Path workspaceDir,
             Set<String> targetFileNames,

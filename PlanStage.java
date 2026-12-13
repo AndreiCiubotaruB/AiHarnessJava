@@ -77,7 +77,13 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             "(?i)^(?:add|create|declare|insert|define|introduce|append|prepend)\\s+(?:new\\s+|declarations?|fields?|variables?|duplicate|cloned?|clone|methods?|functions?|event\\s+handlers?|code\\s+block)\\b"
     );
     private static final Pattern FIELD_DECLARATION_GOAL_PATTERN = Pattern.compile(
-            "(?i)\\b(?:declare\\s+(?:a\\s+|new\\s+)?(?:private|public|protected|internal)\\b|declare\\s+(?:a\\s+|new\\s+)?(?:class\\s+|member\\s+)?fields?\\b|field\\s+declarations?\\b)"
+            "(?i)(?:\\bdeclare\\b[^.;\\n]{0,60}\\bfields?\\b|\\bdeclare\\s+(?:a\\s+|new\\s+)?(?:private|public|protected|internal)\\b|\\bdeclare\\s+(?:a\\s+|new\\s+)?(?:class\\s+|member\\s+)?(?:fields?|variables?)\\b|\\bfield\\s+declarations?\\b)"
+    );
+    private static final Pattern PRODUCER_FUNCTION_GOAL_PATTERN = Pattern.compile(
+            "(?i)(?:^(?:add|create|define|implement|declare|introduce|clone|duplicate)\\b|\\b(?:add|create|define|implement|declare|introduce|clone|duplicate)\\b[^.;\\n]{0,60}\\b(?:methods?|functions?|handlers?|propert(?:y|ies)|helpers?|constructors?|overloads?)\\b)"
+    );
+    private static final Pattern PRODUCER_TYPE_GOAL_PATTERN = Pattern.compile(
+            "(?i)\\b(?:add|create|define|declare|introduce)\\b[^.;\\n]{0,50}\\b(?:class|struct|enum|interface|record)\\b"
     );
     private static final Pattern SPLIT_GUIDANCE_CUE_PATTERN = Pattern.compile(
             "(?i)\\b(?:separate|split|bulk)\\b"
@@ -156,12 +162,17 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         while (true) {
             System.out.printf("%n--- STAGE 3: PLAN (Iteration %d) ---%n", userIteration);
 
-            String focusText = latestGuidance.isBlank()
-                    ? fullUnderstanding
-                    : (latestGuidance + "\n" + fullUnderstanding);
-            String focusKey = latestGuidance.isBlank() ? "__INITIAL__" : latestGuidance;
+            boolean isGuidedFocus = baselineProposal != null && !latestGuidance.isBlank();
+            String focusText = isGuidedFocus
+                    ? ("=== LATEST USER GUIDANCE ===\n" + latestGuidance
+                            + "\n\n=== LAST RETURNED PLAN TASKS ===\n" + formatTasksNumbered(baselineProposal.tasks()))
+                    : fullUnderstanding;
+            String focusKey = isGuidedFocus
+                    ? ("GUIDED::" + latestGuidance + "::" + baselineProposal.tasks().size())
+                    : "__INITIAL__";
             if (!focusKey.equals(cachedAnchorFocusKey)) {
-                oversizedSectionAnchors = resolveOversizedSectionAnchors(oversizedCatalogs, focusText, latestGuidance);
+                oversizedSectionAnchors = resolveOversizedSectionAnchors(
+                        oversizedCatalogs, focusText, isGuidedFocus, activeMaxSectionAnchorChunkChars);
                 cachedAnchorFocusKey = focusKey;
             }
 
@@ -170,6 +181,9 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             SharedContract candidate = buildSharedContractWithRecovery(
                     fullUnderstanding,
                     relevantItems,
+                    oversizedCatalogs,
+                    focusText,
+                    isGuidedFocus,
                     oversizedSectionAnchors,
                     baselineProposal,
                     latestGuidance,
@@ -180,13 +194,16 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                     candidate, baselineProposal, latestGuidance, relevantItems);
             candidate = det.pinnedContract();
 
-            // At most 1 surgical automatic repair for objective C# / on-disk impossibilities (0 extra validation LLM calls)
+            // At most 1 surgical automatic repair for objective C# / on-disk / chronological impossibilities (0 extra validation LLM calls)
             if (!det.hardErrors().isEmpty()) {
                 String hardErrorSummary = String.join("\n", det.hardErrors());
-                System.out.println("  [Stage 3 Structural Check] Fixing objective structural issue(s) (1 quick repair pass):\n" + hardErrorSummary);
+                System.out.println("  [Stage 3 Structural Check] Fixing objective structural/chronological issue(s) (1 quick repair pass):\n" + hardErrorSummary);
                 SharedContract repaired = buildSharedContractWithRecovery(
                         fullUnderstanding,
                         relevantItems,
+                        oversizedCatalogs,
+                        focusText,
+                        isGuidedFocus,
                         oversizedSectionAnchors,
                         candidate,
                         latestGuidance,
@@ -369,17 +386,22 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
     private String resolveOversizedSectionAnchors(
             List<OversizedAnchorCatalog> catalogs,
             String focusText,
-            String latestGuidance) {
+            boolean isGuidedFocus,
+            int totalAnchorCharBudget) {
         if (catalogs == null || catalogs.isEmpty()) {
             return "";
         }
 
-        int perCatalogCharBudget = Math.max(600, activeMaxSectionAnchorChunkChars / Math.max(1, catalogs.size()));
+        int effectiveTotalBudget = Math.max(400, totalAnchorCharBudget);
+        int perCatalogCharBudget = Math.max(400, effectiveTotalBudget / Math.max(1, catalogs.size()));
         StringBuilder out = new StringBuilder();
 
         for (OversizedAnchorCatalog cat : catalogs) {
             List<String> selected;
-            if (!cat.overflowed()) {
+            boolean needsReduction = cat.overflowed()
+                    || estimateLandmarksChars(cat.allLandmarks()) > perCatalogCharBudget;
+
+            if (!needsReduction) {
                 selected = cat.allLandmarks();
             } else {
                 LinkedHashMap<Integer, String> mergedByLine = new LinkedHashMap<>();
@@ -394,7 +416,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                             cat.file(), cat.symbolName(), cat.allLandmarks().size(),
                             cat.priorityLandmarks().size(), cat.remainingLandmarks().size(), chunks.size());
 
-                    List<String> searched = searchRemainingLandmarksLossless(cat, chunks, focusText, latestGuidance);
+                    List<String> searched = searchRemainingLandmarksLossless(cat, chunks, focusText, isGuidedFocus);
                     for (String lm : searched) {
                         mergedByLine.putIfAbsent(extractLandmarkLineNumber(lm), lm);
                     }
@@ -404,7 +426,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
 
                 if (estimateLandmarksChars(selected) > perCatalogCharBudget
                         || selected.size() > activeMaxLandmarksPerChunk) {
-                    selected = reduceLandmarksLossless(cat, selected, focusText, perCatalogCharBudget);
+                    selected = reduceLandmarksLossless(cat, selected, focusText, isGuidedFocus, perCatalogCharBudget);
                 }
             }
 
@@ -426,7 +448,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             OversizedAnchorCatalog cat,
             List<List<String>> chunks,
             String focusText,
-            String latestGuidance) {
+            boolean isGuidedFocus) {
         String sysPrompt = """
             Select ONLY the landmark lines from LANDMARK CHUNK that could serve as needed insertion or edit anchors for the goal/guidance below.
             Rules:
@@ -436,9 +458,9 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             """;
 
         List<String> matches = new ArrayList<>();
-        String focusHeader = (latestGuidance != null && !latestGuidance.isBlank())
-                ? "=== LATEST USER GUIDANCE ===\n" + latestGuidance + "\n\n=== APPROVED UNDERSTANDING ===\n" + focusText
-                : "=== APPROVED UNDERSTANDING ===\n" + focusText;
+        String focusHeader = isGuidedFocus
+                ? focusText
+                : ("=== APPROVED UNDERSTANDING ===\n" + focusText);
 
         for (int i = 0; i < chunks.size(); i++) {
             List<String> chunk = chunks.get(i);
@@ -455,7 +477,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                 if (chunk.size() >= 2) {
                     int mid = chunk.size() / 2;
                     matches.addAll(searchRemainingLandmarksLossless(
-                            cat, List.of(chunk.subList(0, mid), chunk.subList(mid, chunk.size())), focusText, latestGuidance));
+                            cat, List.of(chunk.subList(0, mid), chunk.subList(mid, chunk.size())), focusText, isGuidedFocus));
                 }
                 continue;
             }
@@ -468,7 +490,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                 if (chunk.size() >= 2) {
                     int mid = chunk.size() / 2;
                     matches.addAll(searchRemainingLandmarksLossless(
-                            cat, List.of(chunk.subList(0, mid), chunk.subList(mid, chunk.size())), focusText, latestGuidance));
+                            cat, List.of(chunk.subList(0, mid), chunk.subList(mid, chunk.size())), focusText, isGuidedFocus));
                 }
             }
         }
@@ -479,8 +501,13 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             OversizedAnchorCatalog cat,
             List<String> candidates,
             String focusText,
+            boolean isGuidedFocus,
             int targetCharBudget) {
         List<String> current = candidates;
+        String focusHeader = isGuidedFocus
+                ? focusText
+                : ("=== GOAL ===\n" + focusText);
+
         for (int pass = 1; pass <= 2; pass++) {
             if (estimateLandmarksChars(current) <= targetCharBudget
                     && current.size() <= activeMaxLandmarksPerChunk) {
@@ -488,7 +515,8 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             }
             List<List<String>> chunks = DiffAndPatchManager.chunkLandmarks(
                     current, activeMaxLandmarksPerChunk, targetCharBudget);
-            if (chunks.size() <= 1 && current.size() <= activeMaxLandmarksPerChunk) {
+            if (chunks.size() <= 1 && current.size() <= activeMaxLandmarksPerChunk
+                    && estimateLandmarksChars(current) <= targetCharBudget) {
                 return current;
             }
             String sysPrompt = """
@@ -499,7 +527,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             for (List<String> chunk : chunks) {
                 StringBuilder body = new StringBuilder();
                 for (String lm : chunk) body.append("- ").append(lm).append("\n");
-                String userPrompt = "=== GOAL ===\n" + focusText
+                String userPrompt = focusHeader
                         + "\n\n=== CANDIDATE LANDMARKS (" + cat.file() + " :: " + cat.symbolName() + ") ===\n" + body;
                 try {
                     String raw = llamaClient.chatCompletionNoThink(
@@ -593,6 +621,62 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         return total;
     }
 
+    private List<OversizedAnchorCatalog> filterCatalogsForManifest(
+            List<OversizedAnchorCatalog> catalogs,
+            String manifestSlice) {
+        if (catalogs == null || catalogs.isEmpty() || manifestSlice == null || manifestSlice.isBlank()) {
+            return Collections.emptyList();
+        }
+        Set<String> filesInSlice = new HashSet<>();
+        Pattern filePat = Pattern.compile("(?i)FILE:\\s*([^|]+)");
+        for (String line : manifestSlice.split("\\r?\\n")) {
+            Matcher m = filePat.matcher(line.trim());
+            if (m.find()) {
+                filesInSlice.add(ensureCsExtension(m.group(1).trim()).toLowerCase(Locale.ROOT));
+            }
+        }
+        List<OversizedAnchorCatalog> filtered = new ArrayList<>();
+        for (OversizedAnchorCatalog cat : catalogs) {
+            if (filesInSlice.contains(cat.file().toLowerCase(Locale.ROOT))) {
+                filtered.add(cat);
+            }
+        }
+        return filtered;
+    }
+
+    private String filterAnchorsBlockForManifest(String anchorsBlock, String manifestSlice) {
+        if (anchorsBlock == null || anchorsBlock.isBlank() || manifestSlice == null || manifestSlice.isBlank()) {
+            return "";
+        }
+        Set<String> filesInSlice = new HashSet<>();
+        Pattern filePat = Pattern.compile("(?i)FILE:\\s*([^|]+)");
+        for (String line : manifestSlice.split("\\r?\\n")) {
+            Matcher m = filePat.matcher(line.trim());
+            if (m.find()) {
+                filesInSlice.add(ensureCsExtension(m.group(1).trim()).toLowerCase(Locale.ROOT));
+            }
+        }
+        if (filesInSlice.isEmpty()) return "";
+
+        StringBuilder out = new StringBuilder();
+        boolean includeCurrent = false;
+        Pattern secHeaderPat = Pattern.compile("^\\[([^:]+)::");
+        for (String line : anchorsBlock.split("\\r?\\n")) {
+            String trimmed = line.trim();
+            if (trimmed.startsWith("=== AVAILABLE SECTION ANCHORS")) continue;
+            Matcher sm = secHeaderPat.matcher(trimmed);
+            if (sm.find()) {
+                String f = ensureCsExtension(sm.group(1).trim()).toLowerCase(Locale.ROOT);
+                includeCurrent = filesInSlice.contains(f);
+            }
+            if (includeCurrent) {
+                out.append(line).append("\n");
+            }
+        }
+        if (out.isEmpty()) return "";
+        return "=== AVAILABLE SECTION ANCHORS FOR OVERSIZED RELEVANT ITEMS ===\n" + out.toString().trim();
+    }
+
     // =========================================================================
     // PLAN GENERATION (THINK) + SURGICAL REPAIR MODE + CONTEXT SPLIT RECOVERY
     // =========================================================================
@@ -600,6 +684,9 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
     private SharedContract buildSharedContractWithRecovery(
             String fullUnderstanding,
             String relevantItemsManifest,
+            List<OversizedAnchorCatalog> oversizedCatalogs,
+            String focusText,
+            boolean isGuidedFocus,
             String oversizedSectionAnchors,
             SharedContract currentProposal,
             String latestGuidance,
@@ -607,7 +694,8 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             int depth) {
         try {
             return buildSharedContract(
-                    fullUnderstanding, relevantItemsManifest, oversizedSectionAnchors,
+                    fullUnderstanding, relevantItemsManifest, oversizedCatalogs,
+                    focusText, isGuidedFocus, oversizedSectionAnchors,
                     currentProposal, latestGuidance, structuralFeedback);
         } catch (LlamaClient.ContextLimitExceededException cle) {
             if (depth >= getActiveMaxContextSplitDepth()
@@ -621,10 +709,17 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             }
             System.out.printf("  [Stage 3 Split Recovery] Manifest exceeded context budget. Planning in 2 halves (depth %d)...%n",
                     depth + 1);
+            String leftAnchors = filterAnchorsBlockForManifest(oversizedSectionAnchors, halves.get(0));
+            String rightAnchors = filterAnchorsBlockForManifest(oversizedSectionAnchors, halves.get(1));
+            List<OversizedAnchorCatalog> leftCatalogs = filterCatalogsForManifest(oversizedCatalogs, halves.get(0));
+            List<OversizedAnchorCatalog> rightCatalogs = filterCatalogsForManifest(oversizedCatalogs, halves.get(1));
+
             SharedContract left = buildSharedContractWithRecovery(
-                    fullUnderstanding, halves.get(0), "", currentProposal, latestGuidance, structuralFeedback, depth + 1);
+                    fullUnderstanding, halves.get(0), leftCatalogs, focusText, isGuidedFocus, leftAnchors,
+                    currentProposal, latestGuidance, structuralFeedback, depth + 1);
             SharedContract right = buildSharedContractWithRecovery(
-                    fullUnderstanding, halves.get(1), "", currentProposal, latestGuidance, structuralFeedback, depth + 1);
+                    fullUnderstanding, halves.get(1), rightCatalogs, focusText, isGuidedFocus, rightAnchors,
+                    currentProposal, latestGuidance, structuralFeedback, depth + 1);
             return mergeSharedContracts(left, right);
         }
     }
@@ -632,6 +727,9 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
     private SharedContract buildSharedContract(
             String fullUnderstanding,
             String relevantItemsManifest,
+            List<OversizedAnchorCatalog> oversizedCatalogs,
+            String focusText,
+            boolean isGuidedFocus,
             String oversizedSectionAnchors,
             SharedContract currentProposal,
             String latestGuidance,
@@ -648,9 +746,10 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         String sysPrompt;
         if (isStructuralRepair) {
             sysPrompt = """
-                Repair ONLY the objective structural issues listed under STRUCTURAL FIXES REQUIRED in DRAFT PLAN TO REPAIR.
+                Repair ONLY the objective structural or chronological issues listed under STRUCTURAL FIXES REQUIRED in DRAFT PLAN TO REPAIR.
                 Rules:
                 - PRESERVE all valid tasks, EXACT_NAMES, and CONTRACT_SUMMARY constraints from DRAFT PLAN TO REPAIR. Do NOT abandon valid features or rewrite working tasks into deletion/removal stubs.
+                - CHRONOLOGICAL ORDER: Every step that creates a file, declares a field/type, or defines a method/handler MUST appear BEFORE any step that references, wires, or calls it (even across files). Physically reorder tasks and renumber 1..N when fixing ordering issues.
                 - Workspace files are completely UNMODIFIED before Step 1. TASKS must remain a complete, self-contained plan of every code change required.
                 - Class field declarations MUST target existing `VARIABLE` fields outside methods (NEVER inside `InitializeComponent` or any method body).
                 - If a step put a NEW symbol (like a `_Clone` field or new method) in TARGET, KEEP the step — change ACTION to `INSERT_AFTER` and set TARGET to an EXISTING symbol from RELEVANT ITEMS.
@@ -658,7 +757,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                 - Name every identifier explicitly (no wildcards like `_*_Clone`, no `etc.` or `...`).
                 - Output TASKS FIRST (renumbered 1..N), then CONTRACT_SUMMARY containing ONLY global invariants/constraints (not a separate task checklist). No C# code, no Markdown bold/headings.
                 Output strictly in this plain-text format:
-                THOUGHT: <concise list of the exact structural repairs made>
+                THOUGHT: <concise list of the exact structural/chronological repairs made>
                 EXACT_NAMES: <comma-separated exact identifier names, or NONE>
                 TASKS:
                 1. ACTION: <MODIFY|INSERT_BEFORE|INSERT_AFTER|CREATE_FILE> | FILE: <File.cs> | TYPE: <FUNCTION|VARIABLE|CLASS|ENUM|SECTION|FILE> | TARGET: <ExactExistingCSharpSymbol> | ANCHOR: <LINE n :: exact line, #region, using, or NONE> | DEPS: <comma-separated File.cs::SymbolName or NONE> | GOAL: <clear positive edit description>
@@ -675,7 +774,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                   1) Remove ALL concern-B clauses (properties, Location, events) from the concern-A (bulk instantiation) step so there is ZERO overlap/duplication.
                   2) Carry EVERY detail from the old steps (including Location offset, Size, BackColor, event wiring, etc.) into the concern-B steps so ZERO details are dropped.
                 - CLEAN OMISSION: When LATEST USER GUIDANCE removes or replaces a step/feature, OMIT those step lines completely from TASKS (never emit "(Step deleted)" or "Remove ...", never write negative phrasing like "do not include X").
-                - EXPLICIT REORDERING: When guidance asks to move a step (e.g., "step 8 should be last"), physically move that task to the requested index and renumber 1..N.
+                - CHRONOLOGICAL ORDER & EXPLICIT REORDERING: Keep producer/declaration steps before consumer/wiring steps (even across files); when guidance asks to move a step, physically move that task and renumber 1..N.
                 - FIELD-VS-METHOD PLACEMENT: Class field declarations ALWAYS target existing `VARIABLE` fields outside methods, NEVER `SECTION: InitializeComponent` or any method body.
                 - TARGET must ALWAYS be an EXISTING C# symbol on disk from RELEVANT ITEMS (never put a brand-new symbol name in TARGET):
                   * To add new fields or methods: use `ACTION: INSERT_AFTER` or `INSERT_BEFORE` on an existing `VARIABLE` or `FUNCTION` (`ANCHOR: NONE` or its field line).
@@ -695,7 +794,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                 Rules:
                 - ZERO CHANGES EXIST ON DISK BEFORE STEP 1: Nothing in APPROVED UNDERSTANDING or CONTRACT_SUMMARY has happened yet. TASKS MUST include EVERY step necessary to satisfy ALL requirements from scratch. Never assume anything in CONTRACT_SUMMARY is already done.
                 - Stay scoped to RELEVANT ITEMS (do not invent tasks for unrelated methods not in RELEVANT ITEMS).
-                - Chronological dependency order: producer/declaration tasks MUST come before consumer/caller tasks (even across files).
+                - STRICT CHRONOLOGICAL IMPLEMENTATION ORDER: Every producer/declaration step (creating a file, declaring a field/type, defining a method/event handler) MUST come BEFORE every consumer/caller/wiring step that references it (even if that interleaves files, e.g., declaring fields in Form1.Designer.cs and defining Paint handlers in Form1.cs BEFORE wiring them in InitializeComponent).
                 - Exact full .cs filenames (e.g., Form1.Designer.cs vs Form1.cs). Never target .summary files.
                 - FIELD-VS-METHOD PLACEMENT: Class field declarations ALWAYS target existing `VARIABLE` fields outside methods, NEVER `SECTION: InitializeComponent` or any method body.
                 - TARGET must ALWAYS be an EXISTING C# symbol on disk from RELEVANT ITEMS (never put a brand-new symbol name in TARGET):
@@ -709,8 +808,8 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                 - No C# code, no Markdown bold/headings.
                 Examples:
                 1. ACTION: INSERT_AFTER | FILE: Form1.Designer.cs | TYPE: VARIABLE | TARGET: _trendingStateSurenessWindow | ANCHOR: NONE | DEPS: NONE | GOAL: Declare the 5 cloned PictureBox fields using EXACT_NAMES.
-                2. ACTION: INSERT_BEFORE | FILE: Form1.Designer.cs | TYPE: SECTION | TARGET: InitializeComponent | ANCHOR: LINE 684 :: this.ResumeLayout(false); | DEPS: NONE | GOAL: Instantiate, position, configure, and add the 5 cloned PictureBoxes.
-                3. ACTION: INSERT_AFTER | FILE: Form1.cs | TYPE: FUNCTION | TARGET: _trendingStateSurenessWindow_Paint | ANCHOR: NONE | DEPS: Form1.Designer.cs::_tradeBarViewWindow_Clone | GOAL: Add the cloned paint handler methods using EXACT_NAMES.
+                2. ACTION: INSERT_AFTER | FILE: Form1.cs | TYPE: FUNCTION | TARGET: _trendingStateSurenessWindow_Paint | ANCHOR: NONE | DEPS: Form1.Designer.cs::_tradeBarViewWindow_Clone | GOAL: Add the cloned paint handler methods using EXACT_NAMES.
+                3. ACTION: INSERT_BEFORE | FILE: Form1.Designer.cs | TYPE: SECTION | TARGET: InitializeComponent | ANCHOR: LINE 684 :: this.ResumeLayout(false); | DEPS: Form1.cs::_tradeBarViewWindow_Clone_Paint | GOAL: Instantiate, position, configure, wire handlers, and add the 5 cloned PictureBoxes.
                 Output strictly in this plain-text format:
                 THOUGHT: <concise architectural plan and dependency order>
                 EXACT_NAMES: <comma-separated exact identifier names, or NONE>
@@ -750,9 +849,31 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         }
 
         if (oversizedSectionAnchors != null && !oversizedSectionAnchors.isBlank()) {
-            String candidateWithAnchors = baseUserPrompt + oversizedSectionAnchors + "\n\n";
-            if (!llamaClient.wouldExceedContextBudget(sysPrompt, candidateWithAnchors)) {
-                baseUserPrompt.append(oversizedSectionAnchors).append("\n\n");
+            String anchorsToInclude = oversizedSectionAnchors;
+            if (llamaClient.wouldExceedContextBudget(sysPrompt, baseUserPrompt + anchorsToInclude + "\n\n")) {
+                int reserveTokens = Math.min(2048, Math.max(512, llamaClient.getContextBudgetTokens() / 4));
+                int remainingTokens = llamaClient.getContextBudgetTokens()
+                        - llamaClient.estimateTokens(sysPrompt)
+                        - llamaClient.estimateTokens(baseUserPrompt.toString())
+                        - reserveTokens;
+                int availableAnchorChars = (int) Math.floor(remainingTokens * 2.8);
+
+                if (availableAnchorChars >= 400 && oversizedCatalogs != null && !oversizedCatalogs.isEmpty()) {
+                    int tightenedBudget = Math.max(400, Math.min(activeMaxSectionAnchorChunkChars / 2, availableAnchorChars));
+                    System.out.printf("  [Stage 3 Anchor Budget] Section anchors exceeded prompt budget; tightening anchor budget to %d chars...%n",
+                            tightenedBudget);
+                    anchorsToInclude = resolveOversizedSectionAnchors(
+                            oversizedCatalogs, focusText, isGuidedFocus, tightenedBudget);
+                }
+
+                if (anchorsToInclude != null && !anchorsToInclude.isBlank()
+                        && llamaClient.wouldExceedContextBudget(sysPrompt, baseUserPrompt + anchorsToInclude + "\n\n")) {
+                    throw new LlamaClient.ContextLimitExceededException(
+                            "Stage 3 prompt with section anchors exceeds context budget.");
+                }
+            }
+            if (anchorsToInclude != null && !anchorsToInclude.isBlank()) {
+                baseUserPrompt.append(anchorsToInclude).append("\n\n");
             }
         }
 
@@ -806,7 +927,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
     }
 
     // =========================================================================
-    // LOOP-SAFE DETERMINISTIC DRY-RUN, PINNING & VALIDATION (0 LLM CALLS)
+    // LOOP-SAFE DETERMINISTIC DRY-RUN, PINNING & CHRONOLOGICAL VALIDATION (0 LLM)
     // =========================================================================
 
     private DeterministicCheckResult runDeterministicChecksAndPin(
@@ -839,7 +960,13 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         Map<Path, CsStructuralParser.ParsedFile> parsedFileCache = new HashMap<>();
 
         Set<String> plannedCreatedFiles = new HashSet<>();
-        Map<String, Integer> symbolStepIndex = new HashMap<>();
+        Map<String, Integer> createdFileStepIndex = new HashMap<>();
+        for (PlannedTask t : candidate.tasks()) {
+            if (t.suggestedAction() == DiffAndPatchManager.ActionType.CREATE_FILE) {
+                createdFileStepIndex.putIfAbsent(t.file().toLowerCase(Locale.ROOT), t.stepNumber());
+            }
+        }
+
         List<PlannedTask> pinnedTasks = new ArrayList<>(candidate.tasks().size());
         List<ResolvedStepLocation> validResolvedLocations = new ArrayList<>();
         Map<String, List<Integer>> oversizedClassModifyStepsByFile = new LinkedHashMap<>();
@@ -850,7 +977,6 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         for (PlannedTask origTask : candidate.tasks()) {
             PlannedTask t = origTask;
             String fileLower = t.file().toLowerCase(Locale.ROOT);
-            symbolStepIndex.putIfAbsent(fileLower + "::" + t.targetName().toLowerCase(Locale.ROOT), t.stepNumber());
 
             if (!"SECTION".equalsIgnoreCase(t.targetType())
                     && t.anchor() != null && !t.anchor().isBlank()
@@ -889,7 +1015,13 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             }
 
             if (!existsOnDisk) {
-                if (!plannedCreatedFiles.contains(fileLower)) {
+                Integer createStep = createdFileStepIndex.get(fileLower);
+                if (createStep != null && createStep > t.stepNumber()) {
+                    hardErrors.add(String.format(
+                            "- Chronological order error: Step %d edits %s before Step %d creates it. Move Step %d before Step %d.",
+                            t.stepNumber(), t.file(), createStep, createStep, t.stepNumber()));
+                    resolvedLabels.put(t.stepNumber(), "CREATED LATER IN STEP " + createStep);
+                } else if (!plannedCreatedFiles.contains(fileLower)) {
                     warnings.add("- Step " + t.stepNumber() + " targets non-existent file (not created earlier): " + t.file());
                     resolvedLabels.put(t.stepNumber(), "FILE NOT FOUND");
                 } else {
@@ -1039,7 +1171,10 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             }
 
             // Objective C# impossibility: class field declaration placed inside a method body (e.g., InitializeComponent)
-            if (resolvedSpanForChecks != null && FIELD_DECLARATION_GOAL_PATTERN.matcher(t.goal()).find()) {
+            boolean isFieldTargetOrGoal = "VARIABLE".equalsIgnoreCase(t.targetType())
+                    || "FIELD".equalsIgnoreCase(t.targetType())
+                    || FIELD_DECLARATION_GOAL_PATTERN.matcher(t.goal()).find();
+            if (resolvedSpanForChecks != null && isFieldTargetOrGoal) {
                 String enclosingMethod = findEnclosingMethodName(filePath, resolvedSpanForChecks.startLine(), parsedFileCache);
                 if (enclosingMethod != null) {
                     fieldInMethodStepsByFile.computeIfAbsent(t.file() + "::" + enclosingMethod, k -> new ArrayList<>())
@@ -1088,27 +1223,206 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
 
         String prunedExactNames = pruneUnusedExactNames(candidate.exactNames(), pinnedTasks);
         checkDroppedAndForbiddenSymbolCascade(baselineProposal, prunedExactNames, latestGuidance, pinnedTasks, hardErrors);
+        checkChronologicalOrdering(prunedExactNames, pinnedTasks, fileTextCache, hardErrors);
         checkSummaryTaskCoverageWarnings(candidate.summary(), relevantItemsManifest, pinnedTasks, warnings);
 
-        for (PlannedTask t : pinnedTasks) {
-            for (String dep : t.dependencies()) {
-                String depFile = t.file();
-                String depSym = dep;
-                if (dep.contains("::")) {
-                    String[] parts = dep.split("::", 2);
-                    depFile = ensureCsExtension(parts[0].trim());
-                    depSym = parts[1].trim();
-                }
-                Integer producerStep = symbolStepIndex.get(depFile.toLowerCase(Locale.ROOT) + "::" + depSym.toLowerCase(Locale.ROOT));
-                if (producerStep != null && producerStep > t.stepNumber()) {
-                    warnings.add(String.format("- Step %d depends on %s::%s, which is edited later in Step %d.",
-                            t.stepNumber(), depFile, depSym, producerStep));
+        SharedContract pinnedContract = new SharedContract(prunedExactNames, candidate.summary(), pinnedTasks);
+        return new DeterministicCheckResult(pinnedContract, resolvedLabels, hardErrors, warnings);
+    }
+
+    /**
+     * Deterministic 0-LLM chronological verification: ensures every producer step (CREATE_FILE,
+     * newly declared EXACT_NAMES symbol, or edited targetName) appears before every consumer step
+     * referencing it in FILE, TARGET, ANCHOR, DEPS, or GOAL. Violations are emitted as hardErrors
+     * so the single regression-guarded repair pass reorders tasks cleanly before Stage 4.
+     */
+    private void checkChronologicalOrdering(
+            String exactNames,
+            List<PlannedTask> tasks,
+            Map<Path, String> fileTextCache,
+            List<String> hardErrors) {
+        if (tasks == null || tasks.size() < 2) {
+            return;
+        }
+
+        Map<String, Integer> createdFileProducerStep = new HashMap<>();
+        Map<String, Integer> modifiedTargetStep = new HashMap<>();
+
+        for (PlannedTask t : tasks) {
+            String fileLower = t.file().toLowerCase(Locale.ROOT);
+            if (t.suggestedAction() == DiffAndPatchManager.ActionType.CREATE_FILE) {
+                createdFileProducerStep.putIfAbsent(fileLower, t.stepNumber());
+            }
+            if (t.suggestedAction() == DiffAndPatchManager.ActionType.MODIFY
+                    || t.suggestedAction() == DiffAndPatchManager.ActionType.CREATE_FILE) {
+                String bareTarget = normalizeBareName(t.targetName()).toLowerCase(Locale.ROOT);
+                if (!bareTarget.isEmpty()) {
+                    modifiedTargetStep.putIfAbsent(fileLower + "::" + bareTarget, t.stepNumber());
                 }
             }
         }
 
-        SharedContract pinnedContract = new SharedContract(prunedExactNames, candidate.summary(), pinnedTasks);
-        return new DeterministicCheckResult(pinnedContract, resolvedLabels, hardErrors, warnings);
+        // Identify brand-new symbols from EXACT_NAMES (not already present on disk in any referenced file)
+        Map<String, Integer> newSymbolProducerStep = new LinkedHashMap<>();
+        Map<String, String> lowerToDisplaySymbol = new HashMap<>();
+        for (String sym : parseExactNameTokens(exactNames)) {
+            if (sym.length() < 3) continue;
+            Pattern symPat = Pattern.compile("(?<![A-Za-z0-9_])" + Pattern.quote(sym) + "(?![A-Za-z0-9_])");
+            boolean existsOnDisk = false;
+            for (String text : fileTextCache.values()) {
+                if (text != null && !text.isEmpty() && symPat.matcher(text).find()) {
+                    existsOnDisk = true;
+                    break;
+                }
+            }
+            if (existsOnDisk) continue;
+
+            int bestProducerStep = -1;
+            int bestScore = 0;
+            for (PlannedTask t : tasks) {
+                int score = scoreSymbolProducerStep(t, sym, symPat);
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestProducerStep = t.stepNumber();
+                }
+            }
+            if (bestProducerStep > 0) {
+                String lower = sym.toLowerCase(Locale.ROOT);
+                newSymbolProducerStep.put(lower, bestProducerStep);
+                lowerToDisplaySymbol.put(lower, sym);
+            }
+        }
+
+        Set<String> reportedOrderPairs = new HashSet<>();
+
+        for (PlannedTask t : tasks) {
+            // 1. Explicit DEPS chronological check
+            for (String dep : t.dependencies()) {
+                String depFile = t.file();
+                String depSymRaw = dep;
+                if (dep.contains("::")) {
+                    String[] parts = dep.split("::", 2);
+                    depFile = ensureCsExtension(parts[0].trim());
+                    depSymRaw = parts[1].trim();
+                } else if (dep.toLowerCase(Locale.ROOT).endsWith(".cs")) {
+                    depFile = dep.trim();
+                    depSymRaw = stripLastExtension(depFile);
+                }
+                String depFileLower = depFile.toLowerCase(Locale.ROOT);
+                String depBareLower = normalizeBareName(depSymRaw).toLowerCase(Locale.ROOT);
+
+                Integer producerStep = newSymbolProducerStep.get(depBareLower);
+                if (producerStep == null) {
+                    producerStep = modifiedTargetStep.get(depFileLower + "::" + depBareLower);
+                }
+                if (producerStep == null) {
+                    producerStep = createdFileProducerStep.get(depFileLower);
+                }
+
+                if (producerStep != null && producerStep > t.stepNumber()) {
+                    String pairKey = t.stepNumber() + "->" + producerStep + "::" + depBareLower;
+                    if (reportedOrderPairs.add(pairKey)) {
+                        hardErrors.add(String.format(
+                                "- Chronological order error: Step %d depends on %s::%s, which is produced/modified later in Step %d. "
+                                        + "Reorder tasks so Step %d executes before Step %d.",
+                                t.stepNumber(), depFile, depSymRaw, producerStep, producerStep, t.stepNumber()));
+                    }
+                }
+            }
+
+            // 2. Implicit reference to a file created by a later CREATE_FILE step
+            String taskSearchText = (t.targetName() == null ? "" : t.targetName()) + " "
+                    + (t.anchor() == null ? "" : t.anchor()) + " "
+                    + String.join(" ", t.dependencies()) + " "
+                    + (t.goal() == null ? "" : t.goal());
+
+            for (var entry : createdFileProducerStep.entrySet()) {
+                String createdFileLower = entry.getKey();
+                int createStep = entry.getValue();
+                if (createStep <= t.stepNumber()) continue;
+                String stem = stripLastExtension(createdFileLower);
+                boolean mentionsFile = taskSearchText.toLowerCase(Locale.ROOT).contains(createdFileLower)
+                        || (stem.length() >= 3
+                            && Pattern.compile("(?i)(?<![A-Za-z0-9_])" + Pattern.quote(stem) + "(?![A-Za-z0-9_])")
+                                    .matcher(taskSearchText).find());
+                if (mentionsFile) {
+                    String pairKey = t.stepNumber() + "->" + createStep + "::FILE::" + createdFileLower;
+                    if (reportedOrderPairs.add(pairKey)) {
+                        hardErrors.add(String.format(
+                                "- Chronological order error: Step %d references '%s', which is not created until Step %d. "
+                                        + "Move Step %d before Step %d.",
+                                t.stepNumber(), createdFileLower, createStep, createStep, t.stepNumber()));
+                    }
+                }
+            }
+
+            // 3. Implicit reference to a brand-new EXACT_NAMES symbol produced by a later step
+            for (var entry : newSymbolProducerStep.entrySet()) {
+                String symLower = entry.getKey();
+                int producerStep = entry.getValue();
+                if (producerStep <= t.stepNumber()) continue;
+                String symDisplay = lowerToDisplaySymbol.getOrDefault(symLower, symLower);
+                Pattern symPat = Pattern.compile("(?<![A-Za-z0-9_])" + Pattern.quote(symDisplay) + "(?![A-Za-z0-9_])");
+                if (symPat.matcher(taskSearchText).find()) {
+                    String pairKey = t.stepNumber() + "->" + producerStep + "::" + symLower;
+                    if (reportedOrderPairs.add(pairKey)) {
+                        hardErrors.add(String.format(
+                                "- Chronological order error: Step %d references new symbol '%s', which is declared/defined later in Step %d. "
+                                        + "Reorder tasks chronologically so Step %d executes before Step %d.",
+                                t.stepNumber(), symDisplay, producerStep, producerStep, t.stepNumber()));
+                    }
+                }
+            }
+        }
+    }
+
+    private int scoreSymbolProducerStep(PlannedTask t, String sym, Pattern symPat) {
+        String goal = t.goal() == null ? "" : t.goal();
+        boolean inGoal = symPat.matcher(goal).find();
+        boolean inTarget = t.targetName() != null && normalizeBareName(t.targetName()).equalsIgnoreCase(sym);
+        if (!inGoal && !inTarget) {
+            return 0;
+        }
+        // If this step lists the symbol in DEPS, it is consuming it rather than producing it
+        for (String dep : t.dependencies()) {
+            if (symPat.matcher(dep).find()) {
+                return 0;
+            }
+        }
+
+        String typeUpper = t.targetType() == null ? "" : t.targetType().trim().toUpperCase(Locale.ROOT);
+        DiffAndPatchManager.ActionType action = t.suggestedAction();
+
+        if (action == DiffAndPatchManager.ActionType.CREATE_FILE) {
+            String stem = stripLastExtension(t.file());
+            if (stem.equalsIgnoreCase(sym) || inTarget) {
+                return 100;
+            }
+            if (inGoal) {
+                return 70;
+            }
+        }
+
+        if ("VARIABLE".equals(typeUpper) || "FIELD".equals(typeUpper)
+                || (action != DiffAndPatchManager.ActionType.MODIFY && FIELD_DECLARATION_GOAL_PATTERN.matcher(goal).find())) {
+            return 85;
+        }
+
+        if (("CLASS".equals(typeUpper) || "STRUCT".equals(typeUpper) || "ENUM".equals(typeUpper)
+                || "INTERFACE".equals(typeUpper) || "RECORD".equals(typeUpper))
+                && action != DiffAndPatchManager.ActionType.MODIFY
+                && PRODUCER_TYPE_GOAL_PATTERN.matcher(goal).find()) {
+            return 75;
+        }
+
+        if ("FUNCTION".equals(typeUpper)
+                && (action == DiffAndPatchManager.ActionType.INSERT_AFTER
+                    || action == DiffAndPatchManager.ActionType.INSERT_BEFORE)
+                && PRODUCER_FUNCTION_GOAL_PATTERN.matcher(goal).find()) {
+            return 60;
+        }
+
+        return 0;
     }
 
     private String findEnclosingMethodName(
@@ -1144,10 +1458,6 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         return null;
     }
 
-    /**
-     * Read-only warning (never restores, never triggers repair): flags steps that kept the exact same
-     * GOAL from baselineProposal while silently shifting TYPE, TARGET, or ANCHOR.
-     */
     private void checkUntouchedStepDriftWarnings(
             SharedContract baselineProposal,
             List<PlannedTask> pinnedTasks,
@@ -1194,10 +1504,6 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         }
     }
 
-    /**
-     * Read-only warning (never triggers repair): on split/separation guidance turns, warns if a bulk
-     * instantiation step still assigns properties/events that are also handled in separate steps.
-     */
     private void checkSplitOverlapWarnings(
             String latestGuidance,
             List<PlannedTask> pinnedTasks,
@@ -1680,14 +1986,15 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                   1) Incomplete separation or overlap (e.g., a bulk instantiation step still setting properties/locations that belong in separate steps),
                   2) Dropped details from PREVIOUS PLAN TASKS (e.g., Location offset or event wiring lost during a split),
                   3) Accidental drift on untouched steps (e.g., field declarations moved into a method or changed anchor unexpectedly),
-                  4) Guidance override notice (mention concisely if LATEST USER GUIDANCE overrode an earlier rule or prior CONTRACT_SUMMARY constraint, confirming guidance took priority).
+                  4) Chronological order (any producer/declaration scheduled after a consumer/wiring step),
+                  5) Guidance override notice (mention concisely if LATEST USER GUIDANCE overrode an earlier rule or prior CONTRACT_SUMMARY constraint, confirming guidance took priority).
                   Output ONLY the word `OK` if none of the above apply, OR up to 4 short one-line `- ...` notes. No thinking, no preamble.
                   """
                 : """
                   Do a fast sanity check of PROPOSED PLAN against APPROVED UNDERSTANDING.
                   Use the exact numbered step indices shown in PROPOSED PLAN.
                   Nothing in CONTRACT_SUMMARY is executed before Step 1 — every required change must have an actual step in TASKS.
-                  Output ONLY the word `OK` if all major requirements have explicit steps in TASKS and dependency order looks valid, OR up to 3 short one-line `- ...` warnings (major requirement missing from TASKS, wrong .cs file, duplicate steps on the same anchor, or producer scheduled after consumer). Ignore minor style details. No thinking, no preamble.
+                  Output ONLY the word `OK` if all major requirements have explicit steps in TASKS and chronological producer-before-consumer order looks valid, OR up to 3 short one-line `- ...` warnings (major requirement missing from TASKS, wrong .cs file, duplicate steps on the same anchor, or producer scheduled after consumer). Ignore minor style details. No thinking, no preamble.
                   """;
 
         String payload;
@@ -1805,16 +2112,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
     }
 
     public static String stripMarkdownLabels(String text) {
-        if (text == null) return "";
-        StringBuilder sb = new StringBuilder(text.length());
-        for (String line : text.split("\\r?\\n", -1)) {
-            String cleaned = line
-                    .replaceAll("^\\s*#{1,6}\\s*", "")
-                    .replace("**", "")
-                    .replace("`", "");
-            sb.append(cleaned).append("\n");
-        }
-        return sb.toString();
+        return AbstractWorkflowStage.stripMarkdownLabels(text);
     }
 
     public static String formatPlanForPrompt(SharedContract contract) {

@@ -49,6 +49,25 @@ public abstract class AbstractWorkflowStage<I, O> {
         return activeMaxContextSplitDepth;
     }
 
+    /**
+     * Checks whether {@code currentDepth} is within the stage-local split depth limit.
+     * If exceeded, prompts the user for additional stage-local split depth without mutating limits.txt.
+     */
+    protected boolean ensureSplitDepthAllowed(int currentDepth) {
+        if (currentDepth <= activeMaxContextSplitDepth) {
+            return true;
+        }
+        int extra = interaction.awaitLimitIncreaseGate(
+                "Stage " + getStageNumber() + " (" + getStageName() + ") Context Split Depth",
+                activeMaxContextSplitDepth);
+        if (extra > 0) {
+            // Stage-local only: do NOT mutate limits or limits.txt
+            activeMaxContextSplitDepth += extra;
+            return true;
+        }
+        return false;
+    }
+
     protected abstract O runStageLogic(I input) throws IOException;
 
     protected abstract O handleContextLimitExceeded(
@@ -69,19 +88,10 @@ public abstract class AbstractWorkflowStage<I, O> {
                 return handleContextLimitExceeded(input, lastContextEx, splitDepth);
             } catch (LlamaClient.ContextLimitExceededException cle) {
                 splitDepth++;
-                if (splitDepth <= activeMaxContextSplitDepth) {
+                if (ensureSplitDepthAllowed(splitDepth)) {
                     System.err.printf(
                             "%n[Stage %d: %s] Context limit exceeded (%s). Running stage-specific split recovery (depth %d/%d)...%n",
                             getStageNumber(), getStageName(), cle.getMessage(), splitDepth, activeMaxContextSplitDepth);
-                    lastContextEx = cle;
-                    continue;
-                }
-                int extra = interaction.awaitLimitIncreaseGate(
-                        "Stage " + getStageNumber() + " (" + getStageName() + ") Context Split Depth",
-                        activeMaxContextSplitDepth);
-                if (extra > 0) {
-                    // Stage-local only: do NOT mutate limits or limits.txt
-                    activeMaxContextSplitDepth += extra;
                     lastContextEx = cle;
                     continue;
                 }
@@ -155,6 +165,19 @@ public abstract class AbstractWorkflowStage<I, O> {
             idx = text.indexOf(delim, idx + 1);
         }
         return best;
+    }
+
+    public static String stripMarkdownLabels(String text) {
+        if (text == null) return "";
+        StringBuilder sb = new StringBuilder(text.length());
+        for (String line : text.split("\\r?\\n", -1)) {
+            String cleaned = line
+                    .replaceAll("^\\s*#{1,6}\\s*", "")
+                    .replace("**", "")
+                    .replace("`", "");
+            sb.append(cleaned).append("\n");
+        }
+        return sb.toString();
     }
 
     protected String extractField(String text, String prefix) {

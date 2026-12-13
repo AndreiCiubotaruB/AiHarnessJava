@@ -448,11 +448,8 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
                             System.out.print(".");
                             System.out.flush();
                         }
-                    } else {
-                        String strippedSoFar = stripThinkBlocks(soFar);
-                        if (!strippedSoFar.isEmpty()) {
-                            visibleContentChunks++;
-                        }
+                    } else if (hasSubstantiveVisibleOutput(soFar)) {
+                        visibleContentChunks++;
                     }
                 }
 
@@ -467,7 +464,7 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
                 }
 
                 if (enableThinking
-                        && visibleContentChunks == 0
+                        && !hasSubstantiveVisibleOutput(contentBuilder.toString())
                         && maxReasoningChunksNoOutput > 0
                         && reasoningChunks >= maxReasoningChunksNoOutput) {
                     System.out.println();
@@ -485,7 +482,9 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
                 elapsedSec, reasoningChunks, visibleContentChunks);
 
         if (hitLengthLimit) {
-            if (enableThinking && visibleContentChunks == 0 && (reasoningChunks > 0 || inInlineThink)) {
+            if (enableThinking
+                    && !hasSubstantiveVisibleOutput(contentBuilder.toString())
+                    && (reasoningChunks > 0 || inInlineThink)) {
                 throw new ReasoningRunawayException(
                         "Hit token limit inside reasoning (" + reasoningChunks + " reasoning chunks, 0 output chunks).");
             }
@@ -494,6 +493,18 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
         }
 
         return contentBuilder.toString();
+    }
+
+    private boolean hasSubstantiveVisibleOutput(String rawSoFar) {
+        String stripped = stripThinkBlocks(rawSoFar);
+        if (stripped.isEmpty()) {
+            return false;
+        }
+        // Ignore partial prefixes of "<think>" when the opening tag is split across SSE tokens
+        if (stripped.length() < "<think>".length() && "<think>".startsWith(stripped)) {
+            return false;
+        }
+        return true;
     }
 
     private String readStreamFully(InputStream stream) throws IOException {

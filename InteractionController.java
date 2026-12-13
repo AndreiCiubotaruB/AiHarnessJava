@@ -2,6 +2,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Locale;
 import java.util.Scanner;
+import java.util.Set;
 
 public class InteractionController {
 
@@ -21,6 +22,15 @@ public class InteractionController {
 
     public record StageGateDecision(StageGateType type, String guidanceText) {}
 
+    public enum PlanGateType {
+        YES,
+        RETRY,
+        PREVIOUS,
+        GUIDANCE
+    }
+
+    public record PlanGateDecision(PlanGateType type, String guidanceText) {}
+
     public enum VerifyFinalType {
         YES,
         NO,
@@ -36,6 +46,22 @@ public class InteractionController {
     }
 
     public record VerifyLimitDecision(VerifyLimitType type, int extraIterations, String feedback) {}
+
+    public enum BacktrackDecisionType {
+        YES_REVERT,
+        NO_KEEP_AND_CONTINUE,
+        REVERT_WITH_GUIDANCE
+    }
+
+    public record BacktrackDecision(BacktrackDecisionType type, String guidance) {}
+
+    public enum CascadeDecisionType {
+        PROCEED,
+        CHANGE_GUIDANCE,
+        CANCEL
+    }
+
+    public record CascadeDecision(CascadeDecisionType type, String revisedGuidance) {}
 
     private final Scanner scanner;
 
@@ -78,8 +104,8 @@ public class InteractionController {
                 defaults.getMaxThinkSteps(), 1));
 
         limits.setMaxVerifyIterations(askLimit(
-                "2. Max Automatic Execute -> Verify Iterations",
-                "How many times Stage 4 automatically retries verification failures before asking you (continue with optional feedback, revert, or keep).",
+                "2. Max Automatic Per-Step Execute -> Verify Iterations",
+                "How many times each step in Stage 4 automatically retries semantic verification failures before asking you (continue with optional feedback, revert, or keep).",
                 defaults.getMaxVerifyIterations(), 1));
 
         limits.setMaxContextSplitDepth(askLimit(
@@ -109,7 +135,7 @@ public class InteractionController {
 
         limits.setMaxInspectChunkLines(askLimit(
                 "8. Max Execute Code Slice (lines)",
-                "Maximum C# source lines opened in a single Stage 4 task execution call before falling back to a structural outline + summary slice.",
+                "Maximum C# source lines opened in a single Stage 4 task execution call before falling back to deterministic narrowing, chunked search, or a structural outline.",
                 defaults.getMaxInspectChunkLines(), 1));
 
         limits.setMaxExecuteReadOnlyPaddingLines(askLimit(
@@ -119,7 +145,7 @@ public class InteractionController {
 
         limits.setMaxVerifyChunkChars(askLimit(
                 "10. Max Verify Diff Chunk Size (characters)",
-                "Maximum characters of diffs verified in a single Stage 4 Phase 2 call. Larger diffs are verified in size-bounded batches before the holistic cross-file check.",
+                "Maximum characters of diffs verified in a single Stage 4 verification or feedback call. Larger diffs are split on hunk boundaries.",
                 defaults.getMaxVerifyChunkChars(), 1));
 
         limits.setMaxReasoningChunks(askLimit(
@@ -128,29 +154,29 @@ public class InteractionController {
                 defaults.getMaxReasoningChunks(), 0));
 
         limits.setMaxLandmarksPerChunk(askLimit(
-                "12. Max landmarks per chunk (oversized symbol anchors/outlines)", 
-                "",
-                defaults.getMaxLandmarksPerChunk(), 1));
+                "12. Max Landmarks Per Chunk (oversized symbol anchors/outlines)",
+                "Maximum structural/section landmarks included per Stage 3 anchor-search chunk or Stage 4 oversized-target outline before splitting.",
+                defaults.getMaxLandmarksPerChunk(), 6));
 
         limits.setMaxSectionAnchorChunkChars(askLimit(
-                "13. Max section anchor chunk chars", 
-                "", 
-                defaults.getMaxSectionAnchorChunkChars(), 1));
+                "13. Max Section Anchor Chunk Size (characters)",
+                "Maximum characters of section anchor landmarks sent in a single Stage 3 anchor-search or planning prompt.",
+                defaults.getMaxSectionAnchorChunkChars(), 600));
 
         limits.setMaxReferenceContextChars(askLimit(
-                "14. Max reference context chars (Stage 4 DEPS & manifest)", 
-                "", 
-                defaults.getMaxReferenceContextChars(), 1));
+                "14. Max Reference Context Size (characters)",
+                "Maximum characters of read-only reference context (earlier step signatures, DEPS snippets, and manifest items) attached per Stage 4 execution call.",
+                defaults.getMaxReferenceContextChars(), 800));
 
         limits.setMaxDepSnippetLines(askLimit(
-                "15. Max lines per inline DEPS snippet", 
-                "", 
-                defaults.getMaxDepSnippetLines(), 1));
+                "15. Max Lines Per Inline DEPS Snippet",
+                "Maximum source lines shown inline for each referenced symbol in DEPS during Stage 4 before falling back to a summary and head slice.",
+                defaults.getMaxDepSnippetLines(), 5));
 
         limits.setMaxFeedbackContextChars(askLimit(
-                "16. Max feedback/migration diff context chars",  
-                "",
-                defaults.getMaxFeedbackContextChars(), 1));
+                "16. Max Feedback / Migration Diff Context Size (characters)",
+                "Maximum characters of rolled-back faulty diffs or canceled-step migration diffs passed into Stage 4 fix/replacement steps.",
+                defaults.getMaxFeedbackContextChars(), 600));
 
         return limits;
     }
@@ -243,17 +269,9 @@ public class InteractionController {
         }
     }
 
-    public enum PlanGateType {
-        YES,
-        RETRY,
-        PREVIOUS,
-        GUIDANCE
-    }
-
-    public record PlanGateDecision(PlanGateType type, String guidanceText) {}
-
     public PlanGateDecision awaitPlanStageGate(boolean allowPrevious) {
         while (true) {
+            ping();
             if (allowPrevious) {
                 System.out.print("\n[Plan Gate] Action (y = proceed to Execute & Verify, r = retry with same context, p = show previous plan before guidance, or type guidance):\n> ");
             } else {
@@ -297,9 +315,16 @@ public class InteractionController {
     }
 
     public VerifyLimitDecision awaitVerifyLimitGate(int attemptsDone) {
+        return awaitVerifyLimitGate("", attemptsDone);
+    }
+
+    public VerifyLimitDecision awaitVerifyLimitGate(String contextTitle, int attemptsDone) {
         while (true) {
             ping();
-            System.out.printf("%n[Verification Limit Reached: %d attempt(s) completed]%n", attemptsDone);
+            String label = (contextTitle == null || contextTitle.isBlank())
+                    ? ""
+                    : (" — " + contextTitle);
+            System.out.printf("%n[Verification Limit Reached%s: %d attempt(s) completed]%n", label, attemptsDone);
             System.out.println("Choose an option:");
             System.out.println("  c = continue with extra verification iterations (and optional feedback)");
             System.out.println("  r = revert all file changes (each file in one action) and exit");
@@ -314,13 +339,91 @@ public class InteractionController {
                 return new VerifyLimitDecision(VerifyLimitType.KEEP_AND_EXIT, 0, "");
             }
             if (input.equals("c")) {
-                int extra = askPositiveInt("How many extra verification iterations for this stage only? (e.g., 2): ");
+                int extra = askPositiveInt("How many extra verification iterations for this step/stage only? (e.g., 2): ");
                 System.out.println("Optional feedback/guidance on the current generated changes (press Enter to skip):");
                 System.out.print("> ");
                 String feedback = scanner.nextLine().trim();
                 return new VerifyLimitDecision(VerifyLimitType.CONTINUE, extra, feedback);
             }
             System.out.println("Please enter 'c', 'r', or 'k'.");
+        }
+    }
+
+    public BacktrackDecision awaitBacktrackApprovalGate(
+            int currentStepNumber,
+            Set<Integer> targetEarlierSteps,
+            Set<Integer> dependentSteps,
+            String reason) {
+        while (true) {
+            printDelimiter();
+            ping();
+            System.out.printf("[WARNING: Backtrack to Earlier Step Requested (during Step %d)]%n", currentStepNumber);
+            System.out.println("  Earlier step(s) requested to revert: " + targetEarlierSteps);
+            if (dependentSteps != null && !dependentSteps.isEmpty()) {
+                System.out.println("  Additional dependent step(s) that would also revert: " + dependentSteps);
+            }
+            System.out.println("  Reason:\n  " + (reason == null || reason.isBlank() ? "(No reason provided)" : reason.trim()));
+            System.out.println("\nChoose an option:");
+            System.out.println("  y = yes, continue with revert and re-execute from the earlier step");
+            System.out.println("  n = no, do not revert (earlier step is correct) and continue");
+            System.out.println("  c = revert and retry (with optional guidance)");
+            System.out.print("> ");
+
+            String input = scanner.nextLine().trim().toLowerCase(Locale.ROOT);
+            if (input.equals("y") || input.equals("yes")) {
+                return new BacktrackDecision(BacktrackDecisionType.YES_REVERT, "");
+            }
+            if (input.equals("n") || input.equals("no")) {
+                return new BacktrackDecision(BacktrackDecisionType.NO_KEEP_AND_CONTINUE, "");
+            }
+            if (input.equals("c")) {
+                System.out.println("Optional guidance for retrying the reverted step(s) (press Enter to skip):");
+                System.out.print("> ");
+                String guidance = scanner.nextLine().trim();
+                return new BacktrackDecision(BacktrackDecisionType.REVERT_WITH_GUIDANCE, guidance);
+            }
+            System.out.println("Please enter 'y', 'n', or 'c'.");
+        }
+    }
+
+    public CascadeDecision awaitCascadeConfirmationGate(
+            Set<Integer> mentionedSteps,
+            Set<Integer> cascadedSteps,
+            String cascadeReason) {
+        while (true) {
+            printDelimiter();
+            ping();
+            System.out.println("[WARNING: Your Feedback Would Cascade to Other Steps]");
+            System.out.println("  Step(s) directly referenced by guidance: "
+                    + (mentionedSteps == null || mentionedSteps.isEmpty() ? "(None)" : mentionedSteps));
+            System.out.println("  Additional step(s) that would cascade / require re-execution: "
+                    + (cascadedSteps == null || cascadedSteps.isEmpty() ? "(None)" : cascadedSteps));
+            System.out.println("  Why cascades would happen:\n  "
+                    + (cascadeReason == null || cascadeReason.isBlank() ? "(Unspecified dependency or edit overlap)" : cascadeReason.trim()));
+            System.out.println("\nChoose an option:");
+            System.out.println("  y = proceed with cascading rollback and re-execution");
+            System.out.println("  g = change/revise your guidance");
+            System.out.println("  n = cancel feedback and keep current changes untouched");
+            System.out.print("> ");
+
+            String input = scanner.nextLine().trim().toLowerCase(Locale.ROOT);
+            if (input.equals("y") || input.equals("yes")) {
+                return new CascadeDecision(CascadeDecisionType.PROCEED, "");
+            }
+            if (input.equals("n") || input.equals("no")) {
+                return new CascadeDecision(CascadeDecisionType.CANCEL, "");
+            }
+            if (input.equals("g")) {
+                System.out.println("Enter your revised guidance:");
+                System.out.print("> ");
+                String revised = scanner.nextLine().trim();
+                if (revised.isEmpty()) {
+                    System.out.println("Guidance cannot be empty. Choose 'n' to cancel or enter revised guidance.");
+                    continue;
+                }
+                return new CascadeDecision(CascadeDecisionType.CHANGE_GUIDANCE, revised);
+            }
+            System.out.println("Please enter 'y', 'g', or 'n'.");
         }
     }
 

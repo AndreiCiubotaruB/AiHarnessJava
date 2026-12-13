@@ -109,14 +109,14 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
                 - Keep each numbered item concise, concrete, and self-contained (avoid verbose narrative paragraphs).
                 - Every distinct operation, layout/logic rule, and file responsibility MUST appear under REQUIREMENTS_AND_RULES.
                 - Every strict invariant, naming constraint, no-regression rule, and verification condition MUST appear under CONSTRAINTS_AND_ACCEPTANCE.
-                Output strictly in this format:
+                Output strictly in this plain-text format (no Markdown headings or bold on section headers):
                 UNDERSTANDING:
                 SCOPE_AND_FILES:
                 - Goal: <1-sentence goal>
                 - Target Files / Symbols: <exact .cs file names, classes, or controls mentioned, or "Determine from workspace summaries">
                 REQUIREMENTS_AND_RULES:
-                1. **<Step/Aspect Title>:** <concise technical requirement naming responsible file(s)>
-                2. **<Step/Aspect Title>:** <concise technical requirement naming responsible file(s)>
+                1. <Step/Aspect Title>: <concise technical requirement naming responsible file(s)>
+                2. <Step/Aspect Title>: <concise technical requirement naming responsible file(s)>
                 CONSTRAINTS_AND_ACCEPTANCE:
                 - <strict constraint, edge case, naming requirement, or acceptance check>
                 """;
@@ -126,9 +126,10 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
                     specSysPrompt,
                     "USER PROMPT:\n" + latestUnderstanding
             );
-            String understanding = extractBlockAfter(specResponse, "UNDERSTANDING:");
+            String normalizedSpec = stripMarkdownLabels(specResponse);
+            String understanding = extractBlockAfter(normalizedSpec, "UNDERSTANDING:");
             if (understanding.isBlank()) {
-                understanding = specResponse.trim();
+                understanding = normalizedSpec.trim();
             }
 
             // Pass 1B (Thinking): Check ONLY for genuine technical ambiguities (do not rewrite the spec)
@@ -140,7 +141,7 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
                 - Do NOT rewrite the specification.
                 - Do NOT flag missing source-code details (line numbers, class internals, exact existing method names) — later stages inspect the codebase.
                 - Mark a check OK unless a genuine ambiguity blocks planning.
-                Output strictly in this format:
+                Output strictly in this plain-text format:
                 CHECK_1_SCOPE_AND_FILES: <OK, or 1 concise sentence stating what target file/scope is unclear>
                 CHECK_2_TERMINOLOGY: <OK, or 1 concise sentence stating any colloquial or ambiguous technical term>
                 CHECK_3_MISSING_VALUES_OR_RULES: <OK, or 1 concise sentence stating any missing threshold, naming rule, or behavior>
@@ -152,7 +153,8 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
             String ambiguityPayload = "USER PROMPT:\n" + latestUnderstanding
                     + "\n\nSTRUCTURED SPECIFICATION:\n" + understanding;
             String ambiguityResponse = llamaClient.chatCompletion(ambiguitySysPrompt, ambiguityPayload);
-            String ambiguities = extractBlockAfter(ambiguityResponse, "AMBIGUITIES:");
+            String normalizedAmb = stripMarkdownLabels(ambiguityResponse);
+            String ambiguities = extractBlockAfter(normalizedAmb, "AMBIGUITIES:");
             if (ambiguities.isBlank()) {
                 ambiguities = "NONE";
             }
@@ -169,15 +171,15 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
             - Apply the LATEST GUIDANCE PROMPT accurately without dropping or summarizing away any requirement.
             - Always preserve exact full .cs filenames including multi-dot names (e.g., distinguish Form1.cs from Form1.Designer.cs; never collapse them to just Form1).
             - Maintain the exact three-section format (avoid verbose narrative paragraphs).
-            Output strictly in this format:
+            Output strictly in this plain-text format (no Markdown headings or bold on section headers):
             AMBIGUITIES: <NONE, or any remaining technical ambiguities>
             UNDERSTANDING:
             SCOPE_AND_FILES:
             - Goal: <1-sentence goal>
             - Target Files / Symbols: <exact .cs file names, classes, or controls mentioned, or "Determine from workspace summaries">
             REQUIREMENTS_AND_RULES:
-            1. **<Step/Aspect Title>:** <concise technical requirement naming responsible file(s)>
-            2. **<Step/Aspect Title>:** <concise technical requirement naming responsible file(s)>
+            1. <Step/Aspect Title>: <concise technical requirement naming responsible file(s)>
+            2. <Step/Aspect Title>: <concise technical requirement naming responsible file(s)>
             CONSTRAINTS_AND_ACCEPTANCE:
             - <strict constraint, edge case, naming requirement, or acceptance check>
             """;
@@ -185,8 +187,9 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
         String userPayload = "PREVIOUS UNDERSTANDING:\n" + latestUnderstanding + "\n\n"
                 + "LATEST GUIDANCE PROMPT:\n" + latestGuidance;
         String response = llamaClient.chatCompletion(guidedSysPrompt, userPayload);
+        String normalizedGuided = stripMarkdownLabels(response);
 
-        String ambiguities = extractBlockAfter(response, "AMBIGUITIES:");
+        String ambiguities = extractBlockAfter(normalizedGuided, "AMBIGUITIES:");
         int undInAmbIdx = ambiguities.indexOf("UNDERSTANDING:");
         if (undInAmbIdx != -1) {
             ambiguities = ambiguities.substring(0, undInAmbIdx).trim();
@@ -195,7 +198,7 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
             ambiguities = "NONE";
         }
 
-        String understanding = extractBlockAfter(response, "UNDERSTANDING:");
+        String understanding = extractBlockAfter(normalizedGuided, "UNDERSTANDING:");
         int trailingAmbIdx = understanding.indexOf("\nAMBIGUITIES:");
         if (trailingAmbIdx != -1) {
             understanding = understanding.substring(0, trailingAmbIdx).trim();

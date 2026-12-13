@@ -293,7 +293,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                 + "\n\n=== NEWLY SCANNED ITEMS ===\n" + (scanned.isBlank() ? "(None)" : scanned);
 
         try {
-            String response = thinkLoop.executeLoop(sysPrompt, userPrompt, 1);
+            String response = thinkLoop.executeLoop(sysPrompt, userPrompt, 1, getActiveMaxContextSplitDepth());
             String block = extractBlockAfter(response, "RELEVANT_ITEMS:");
             if (block.isBlank()) {
                 return mergeItemLinesDeduplicated(prev, scanned);
@@ -626,7 +626,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
             """;
 
         String passPrompt = baseContext + "\n\n=== CURRENT CLASS SUMMARY CHUNK ===\n" + chunkText;
-        String response = thinkLoop.executeLoop(sysPrompt, passPrompt, 1);
+        String response = thinkLoop.executeLoop(sysPrompt, passPrompt, 1, getActiveMaxContextSplitDepth());
 
         String refField = extractField(response, "REFERENCED_FILES_OR_TYPES:");
         referencedNames.addAll(parseCsvNames(refField));
