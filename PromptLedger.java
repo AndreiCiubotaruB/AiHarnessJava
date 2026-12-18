@@ -2,11 +2,13 @@ import java.util.*;
 
 public class PromptLedger {
 
+    public static final String SECTION_PREAMBLE = "__PREAMBLE__";
     public static final String SECTION_SCOPE = "SCOPE_AND_FILES:";
     public static final String SECTION_REQUIREMENTS = "REQUIREMENTS_AND_RULES:";
     public static final String SECTION_CONSTRAINTS = "CONSTRAINTS_AND_ACCEPTANCE:";
 
     private final String approvedUnderstanding;
+    private final String preamble;
     private final String scopeAndFiles;
     private final String requirementsAndRules;
     private final String constraintsAndAcceptance;
@@ -15,6 +17,7 @@ public class PromptLedger {
     public PromptLedger(String approvedUnderstanding) {
         this.approvedUnderstanding = approvedUnderstanding == null ? "" : approvedUnderstanding.trim();
         Map<String, String> parsed = parseStructuredUnderstanding(this.approvedUnderstanding);
+        this.preamble = parsed.getOrDefault(SECTION_PREAMBLE, "");
         this.scopeAndFiles = parsed.getOrDefault(SECTION_SCOPE, "");
         this.requirementsAndRules = parsed.getOrDefault(SECTION_REQUIREMENTS, "");
         this.constraintsAndAcceptance = parsed.getOrDefault(SECTION_CONSTRAINTS, "");
@@ -27,6 +30,7 @@ public class PromptLedger {
             String constraintsAndAcceptance) {
         this.approvedUnderstanding = approvedUnderstanding == null ? "" : approvedUnderstanding.trim();
         Map<String, String> fallback = parseStructuredUnderstanding(this.approvedUnderstanding);
+        this.preamble = fallback.getOrDefault(SECTION_PREAMBLE, "");
         this.scopeAndFiles = (scopeAndFiles != null && !scopeAndFiles.isBlank())
                 ? scopeAndFiles.trim()
                 : fallback.getOrDefault(SECTION_SCOPE, "");
@@ -40,6 +44,7 @@ public class PromptLedger {
 
     public static Map<String, String> parseStructuredUnderstanding(String rawUnderstanding) {
         Map<String, String> sections = new LinkedHashMap<>();
+        sections.put(SECTION_PREAMBLE, "");
         sections.put(SECTION_SCOPE, "");
         sections.put(SECTION_REQUIREMENTS, "");
         sections.put(SECTION_CONSTRAINTS, "");
@@ -49,6 +54,7 @@ public class PromptLedger {
 
         String currentKey = null;
         Map<String, StringBuilder> builders = new LinkedHashMap<>();
+        builders.put(SECTION_PREAMBLE, new StringBuilder());
         builders.put(SECTION_SCOPE, new StringBuilder());
         builders.put(SECTION_REQUIREMENTS, new StringBuilder());
         builders.put(SECTION_CONSTRAINTS, new StringBuilder());
@@ -70,6 +76,8 @@ public class PromptLedger {
                 if (!rest.isEmpty()) builders.get(currentKey).append(rest).append("\n");
             } else if (currentKey != null) {
                 builders.get(currentKey).append(line).append("\n");
+            } else {
+                builders.get(SECTION_PREAMBLE).append(line).append("\n");
             }
         }
 
@@ -81,6 +89,10 @@ public class PromptLedger {
 
     public String getApprovedUnderstanding() {
         return approvedUnderstanding;
+    }
+
+    public String getPreamble() {
+        return preamble;
     }
 
     public String getScopeAndFiles() {
@@ -100,6 +112,9 @@ public class PromptLedger {
             return approvedUnderstanding;
         }
         StringBuilder sb = new StringBuilder();
+        if (!preamble.isBlank()) {
+            sb.append(preamble).append("\n\n");
+        }
         if (!scopeAndFiles.isBlank()) {
             sb.append(SECTION_SCOPE).append("\n").append(scopeAndFiles).append("\n\n");
         }

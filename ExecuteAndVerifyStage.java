@@ -85,19 +85,21 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
 
     private record FeedbackAnalysis(
             Set<Integer> mentionedSteps,
+            Set<Integer> inPlaceRefineSteps,
+            Set<Integer> revertAndReapplySteps,
             Set<Integer> cancelSteps,
-            boolean llmDetectedCascade,
-            Set<Integer> llmCascadeSteps,
-            String llmCascadeReason,
+            String revertReason,
             Map<Integer, String> perStepGuidance,
             String updatedExactNames,
             String updatedContractSummary,
             List<PlacedExtraTask> extraTasks,
-            String overallSummary) {}
+            String overallSummary,
+            boolean fellBackToNoThink) {}
 
-    private record DeterministicCascadeResult(
-            Set<Integer> cascadedSteps,
-            List<String> reasons) {}
+    private record PhysicalRollbackCheckResult(
+            Set<Integer> physicalCollisionSteps,
+            List<String> physicalReasons,
+            List<String> advisoryNotes) {}
 
     private enum StepLoopStatus {
         PASSED,
@@ -122,7 +124,8 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
             String contractSummary,
             Map<Integer, PlanStage.PlannedTask> updatedTasksByStep,
             Set<Integer> cancelSteps,
-            List<PlacedExtraTask> extraTasks) {}
+            List<PlacedExtraTask> extraTasks,
+            boolean fellBackToNoThink) {}
 
     private record PlanValidationResult(
             InteractionController.PlanRevisionDecisionType decisionType,
@@ -144,6 +147,18 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
             boolean isBlamed,
             boolean isFixPass) {}
 
+    private record MidRefinementSnapshot(
+            int stepNumber,
+            boolean awaitingVerify,
+            int verifyAttempt,
+            int maxVerifyAttempts,
+            boolean retryPass,
+            String stepSpecificGuidance,
+            String latestVerifierFeedback,
+            String prevFaultyDiff,
+            String prevBlamedKey,
+            ExecuteStep.ExecutedStepRecord lastRefinedRec) {}
+
     @FunctionalInterface
     private interface ContextAwareCall<T> {
         T call() throws IOException;
@@ -164,9 +179,12 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
         final Map<Integer, String> previousBlamedPatchKeyByStep = new HashMap<>();
         final Set<Integer> explicitlyBlamedSteps = new HashSet<>();
         final Set<Integer> userLockedSteps = new TreeSet<>();
+        final Set<Integer> noThinkVerifiedSteps = new TreeSet<>();
         final Set<Integer> pendingSteps = new LinkedHashSet<>();
         final Map<Integer, String> pendingRefinements = new TreeMap<>();
         MidStepSnapshot resumedMidStep = null;
+        MidStepSnapshot activeMidStep = null;
+        MidRefinementSnapshot resumedMidRefinement = null;
         int nextStepNumber;
 
         StageState(String workingManifest, PlanStage.SharedContract contract) {
@@ -184,7 +202,6 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
     private static final Pattern STEP_FEEDBACK_LINE_PATTERN = Pattern.compile(
             "(?i)^(?:[-*•]\\s*)?STEP\\s*(\\d+)\\s*[:\\-]\\s*(.+)$"
     );
-
     private static final Pattern STEP_TASK_LINE_PATTERN = Pattern.compile(
             "(?i)^(?:[-*•]\\s*)?(?:STEP\\s*)?(\\d+)\\s*[:.)\\-]\\s*(.+)$"
     );
@@ -273,75 +290,98 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
                     state.activeTasks.size(), limits.getMaxVerifyIterations());
         }
 
-        int initialNextStep = nextPendingStepNumber(state);
+        int initialNextWork = nextPendingWorkStepNumber(state);
         publishCheckpoint(state,
-                initialNextStep < 0
+                initialNextWork < 0
                         ? "Ready for final verification gate"
-                        : ("Queued at Step " + initialNextStep),
-                state.resumedMidStep);
+                        : ("Queued at Step " + initialNextWork),
+                state.resumedMidStep,
+                state.resumedMidRefinement);
 
         while (true) {
             // =================================================================
-            // CHRONOLOGICAL PER-STEP EXECUTION & ISOLATED DUAL VERIFICATION
-            // Driven by activeTasks list order so spliced EXTRA_TASKS execute in place.
+            // CHRONOLOGICAL PER-STEP EXECUTION, REFINEMENT & DUAL VERIFICATION
+            // Driven strictly by activeTasks order so earlier refinements,
+            // reverted steps, and spliced EXTRA_TASKS always land before later work.
             // =================================================================
             while (true) {
-                int stepNum = nextPendingStepNumber(state);
+                int stepNum = nextPendingWorkStepNumber(state);
                 if (stepNum < 0) {
                     state.pendingSteps.clear();
+                    state.pendingRefinements.clear();
                     break;
                 }
-                PlanStage.PlannedTask task = state.taskByStep.get(stepNum);
-                if (task == null) {
-                    state.pendingSteps.remove(stepNum);
-                    continue;
-                }
 
-                StepLoopStatus status = runSingleStepWithDualVerification(state, task);
-                switch (status) {
-                    case PASSED -> {
+                // Prefer pendingSteps if a step is queued for full execution (and clear any redundant refinement entry)
+                if (state.pendingSteps.contains(stepNum)) {
+                    state.pendingRefinements.remove(stepNum);
+                    PlanStage.PlannedTask task = state.taskByStep.get(stepNum);
+                    if (task == null) {
                         state.pendingSteps.remove(stepNum);
-                        int followingStep = nextPendingStepNumber(state);
-                        publishCheckpoint(state,
-                                followingStep < 0
-                                        ? ("Completed Step " + stepNum + " (all steps passed)")
-                                        : ("Completed Step " + stepNum + "; next Step " + followingStep),
-                                null);
+                        continue;
                     }
-                    case BACKTRACKED, REQUEUED_CASCADE -> {
-                        int requeuedStep = nextPendingStepNumber(state);
-                        publishCheckpoint(state,
-                                requeuedStep < 0
-                                        ? "Requeued after backtrack/cascade"
-                                        : ("Requeued chronologically at Step " + requeuedStep),
-                                null);
+
+                    StepLoopStatus status = runSingleStepWithDualVerification(state, task);
+                    state.activeMidStep = null;
+                    switch (status) {
+                        case PASSED -> {
+                            state.pendingSteps.remove(stepNum);
+                            int followingStep = nextPendingWorkStepNumber(state);
+                            publishCheckpoint(state,
+                                    followingStep < 0
+                                            ? ("Completed Step " + stepNum + " (all steps passed)")
+                                            : ("Completed Step " + stepNum + "; next Step " + followingStep),
+                                    null, null);
+                        }
+                        case BACKTRACKED, REQUEUED_CASCADE -> {
+                            int requeuedStep = nextPendingWorkStepNumber(state);
+                            publishCheckpoint(state,
+                                    requeuedStep < 0
+                                            ? "Requeued after backtrack/update"
+                                            : ("Requeued chronologically at Step " + requeuedStep),
+                                    null, null);
+                        }
+                        case ABORT_REVERT -> {
+                            diffManager.rollback(state.trackedFiles);
+                            activeTrackedFiles.clear();
+                            interaction.notifyWorkflowEnded("All changes reverted. Exiting workflow.");
+                            return new Outcome(false, state.trackedFiles, "", "");
+                        }
+                        case ABORT_KEEP -> {
+                            String currentDiffs = collectCombinedDiffs(state.trackedFiles);
+                            activeTrackedFiles.clear();
+                            interaction.notifyWorkflowEnded("Exiting without reverting changes.");
+                            return new Outcome(false, state.trackedFiles,
+                                    formatFinalBulletSummary(state.contract, state.executedByStep,
+                                            "Exited at user request before all steps passed."),
+                                    currentDiffs);
+                        }
                     }
-                    case ABORT_REVERT -> {
-                        diffManager.rollback(state.trackedFiles);
-                        activeTrackedFiles.clear();
-                        interaction.notifyWorkflowEnded("All changes reverted. Exiting workflow.");
-                        return new Outcome(false, state.trackedFiles, "", "");
-                    }
-                    case ABORT_KEEP -> {
-                        String currentDiffs = collectCombinedDiffs(state.trackedFiles);
-                        activeTrackedFiles.clear();
-                        interaction.notifyWorkflowEnded("Exiting without reverting changes.");
-                        return new Outcome(false, state.trackedFiles,
-                                formatFinalBulletSummary(state.contract, state.executedByStep,
-                                        "Exited at user request before all steps passed."),
-                                currentDiffs);
+                } else if (state.pendingRefinements.containsKey(stepNum)) {
+                    String refGuidance = state.pendingRefinements.get(stepNum);
+                    StepLoopStatus refStatus = runIsolatedStepRefinement(state, stepNum, refGuidance);
+                    switch (refStatus) {
+                        case PASSED -> {
+                            state.pendingRefinements.remove(stepNum);
+                            int followingStep = nextPendingWorkStepNumber(state);
+                            publishCheckpoint(state,
+                                    followingStep < 0
+                                            ? ("Completed in-place refinement for Step " + stepNum)
+                                            : ("Completed in-place refinement for Step " + stepNum + "; next Step " + followingStep),
+                                    state.activeMidStep, null);
+                        }
+                        case ABORT_KEEP -> {
+                            String currentDiffs = collectCombinedDiffs(state.trackedFiles);
+                            activeTrackedFiles.clear();
+                            interaction.notifyWorkflowEnded("Exiting without reverting changes.");
+                            return new Outcome(false, state.trackedFiles,
+                                    formatFinalBulletSummary(state.contract, state.executedByStep,
+                                            "Exited at user request during in-place step refinement."),
+                                    currentDiffs);
+                        }
+                        default -> state.pendingRefinements.remove(stepNum);
                     }
                 }
-            }
-
-            // Drain any pending non-cascading refinements in chronological plan order
-            while (!state.pendingRefinements.isEmpty()) {
-                int refStep = nextPendingRefinementStep(state);
-                String refGuidance = state.pendingRefinements.get(refStep);
-                publishCheckpoint(state, "Applying non-cascading refinement to Step " + refStep, null);
-                runIsolatedStepRefinement(state, refStep, refGuidance);
-                state.pendingRefinements.remove(refStep);
-                publishCheckpoint(state, "Finished non-cascading refinement for Step " + refStep, null);
             }
 
             // =================================================================
@@ -354,7 +394,7 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
             // =================================================================
             // ALL STEPS PASSED — FINAL VERIFY GATE
             // =================================================================
-            publishCheckpoint(state, "All steps passed — awaiting final Verify Gate", null);
+            publishCheckpoint(state, "All steps passed — awaiting final Verify Gate", null, null);
 
             String verifyHeadline = globalCheck.passed()
                     ? ("All " + state.activeTasks.size() + " step(s) individually passed local & semantic verification; fast end-of-plan check: OK.")
@@ -368,6 +408,13 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
             System.out.println("\n=== SUMMARY OF CHANGES MADE ===\n" + bulletSummary);
             System.out.println("\n=== GENERATED GIT-STYLE DIFFS ===\n"
                     + (combinedDiffs.isEmpty() ? "(No diffs generated)" : combinedDiffs));
+
+            if (!state.noThinkVerifiedSteps.isEmpty()) {
+                System.out.println("\n=== [WARNING] VERIFICATION FELL BACK TO NO-THINK MODE ===");
+                System.out.println("The following step(s) hit maxReasoningChunks during VerifyStep and passed only under no-think fallback:");
+                System.out.println("  Steps: " + state.noThinkVerifiedSteps);
+                System.out.println("(Review these diffs carefully before pressing 'y', or provide feedback / increase maxReasoningChunks.)");
+            }
 
             if (globalCheck.passed()) {
                 System.out.println("\n=== FAST END-OF-PLAN GLOBAL CHECK ===\n" + globalCheck.notes());
@@ -400,6 +447,17 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
     // CHRONOLOGICAL ORDER HELPERS (DRIVEN BY activeTasks ORDER, NOT STEP ID)
     // =========================================================================
 
+    private int nextPendingWorkStepNumber(StageState state) {
+        if (state.pendingSteps.isEmpty() && state.pendingRefinements.isEmpty()) return -1;
+        for (PlanStage.PlannedTask t : state.activeTasks) {
+            int s = t.stepNumber();
+            if (state.pendingSteps.contains(s) || state.pendingRefinements.containsKey(s)) {
+                return s;
+            }
+        }
+        return -1;
+    }
+
     private int nextPendingStepNumber(StageState state) {
         if (state.pendingSteps.isEmpty()) return -1;
         for (PlanStage.PlannedTask t : state.activeTasks) {
@@ -408,15 +466,6 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
             }
         }
         return -1;
-    }
-
-    private int nextPendingRefinementStep(StageState state) {
-        for (PlanStage.PlannedTask t : state.activeTasks) {
-            if (state.pendingRefinements.containsKey(t.stepNumber())) {
-                return t.stepNumber();
-            }
-        }
-        return state.pendingRefinements.keySet().iterator().next();
     }
 
     private int getStepOrderIndex(StageState state, int stepNumber) {
@@ -533,13 +582,16 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
             } else {
                 stepVerifyAttempt++;
 
+                MidStepSnapshot execSnap = new MidStepSnapshot(
+                        stepNum, false, stepVerifyAttempt - 1, stepMaxVerifyAttempts,
+                        List.copyOf(stepVerifyStateHistory), consecutiveCycleHits, antiCycleNote,
+                        latestStepVerifierFeedback, movedFromCanceled, prevFaultyDiff, prevBlamedPatchKey,
+                        isBlamed, isFixPass);
+                state.activeMidStep = execSnap;
                 publishCheckpoint(state,
                         String.format("Executing Step %d (%s :: %s, attempt %d/%d)",
                                 stepNum, task.file(), task.targetName(), stepVerifyAttempt, stepMaxVerifyAttempts),
-                        new MidStepSnapshot(stepNum, false, stepVerifyAttempt - 1, stepMaxVerifyAttempts,
-                                List.copyOf(stepVerifyStateHistory), consecutiveCycleHits, antiCycleNote,
-                                latestStepVerifierFeedback, movedFromCanceled, prevFaultyDiff, prevBlamedPatchKey,
-                                isBlamed, isFixPass));
+                        execSnap, null);
 
                 ExecuteStep.StepFailureFeedback failureFeedback = isFixPass
                         ? new ExecuteStep.StepFailureFeedback(
@@ -555,7 +607,6 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
                 rec = executeTaskWithRecovery(
                         state, task, stepGuidance, failureFeedback, isFixPass, false, null);
 
-                // Check if ExecuteStep explicitly signaled a blocking conflict with an earlier completed step
                 if (rec.backtrackRequested() && !rec.backtrackTargetSteps().isEmpty()) {
                     StepLoopStatus btOutcome = handleBacktrackRequest(
                             state, task, rec, rec.backtrackTargetSteps(), rec.backtrackReason(), false);
@@ -571,16 +622,19 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
 
                 state.executedByStep.put(stepNum, rec);
                 state.workingManifest = syncWorkingManifestAfterApply(state.workingManifest, rec);
+                refreshCachedExecutedSpansForFile(state, csFile);
             }
 
-            // Record live checkpoint BEFORE VerifyStep so an interrupt here resumes directly at VerifyStep (never double-applying)
+            MidStepSnapshot verifySnap = new MidStepSnapshot(
+                    stepNum, true, stepVerifyAttempt, stepMaxVerifyAttempts,
+                    List.copyOf(stepVerifyStateHistory), consecutiveCycleHits, antiCycleNote,
+                    latestStepVerifierFeedback, movedFromCanceled, prevFaultyDiff, prevBlamedPatchKey,
+                    isBlamed, isFixPass);
+            state.activeMidStep = verifySnap;
             publishCheckpoint(state,
                     String.format("Verifying Step %d (%s :: %s, attempt %d/%d)",
                             stepNum, task.file(), task.targetName(), stepVerifyAttempt, stepMaxVerifyAttempts),
-                    new MidStepSnapshot(stepNum, true, stepVerifyAttempt, stepMaxVerifyAttempts,
-                            List.copyOf(stepVerifyStateHistory), consecutiveCycleHits, antiCycleNote,
-                            latestStepVerifierFeedback, movedFromCanceled, prevFaultyDiff, prevBlamedPatchKey,
-                            isBlamed, isFixPass));
+                    verifySnap, null);
 
             // --- VERIFICATION 2: ISOLATED PER-STEP SEMANTIC VERIFICATION (via VerifyStep) ---
             System.out.printf("  [Step %d Verify %d/%d] Verifying step diff attains plan goal & nothing extra (think)...%n",
@@ -590,13 +644,24 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
                     state, task, rec, stepGuidance, antiCycleNote);
             antiCycleNote = "";
 
+            if (verify.fellBackToNoThink()) {
+                System.out.printf("  [WARNING] Step %d VerifyStep hit maxReasoningChunks and fell back to no-think mode (verdict=%s).%n",
+                        stepNum, verify.passed() ? "PASSED" : "FAILED");
+            }
+
             if (verify.passed()) {
-                System.out.printf("  -> [Step %d PASSED] %s%n",
-                        stepNum, verify.summary().isBlank() ? "Verified complete with no extra changes." : verify.summary());
+                if (verify.fellBackToNoThink()) {
+                    state.noThinkVerifiedSteps.add(stepNum);
+                } else {
+                    state.noThinkVerifiedSteps.remove(stepNum);
+                }
+                System.out.printf("  -> [Step %d PASSED%s] %s%n",
+                        stepNum,
+                        verify.fellBackToNoThink() ? " (NO-THINK FALLBACK)" : "",
+                        verify.summary().isBlank() ? "Verified complete with no extra changes." : verify.summary());
                 return StepLoopStatus.PASSED;
             }
 
-            // If VerifyStep believes an earlier completed step must change, gate behind user approval (y/n/c)
             Set<Integer> validEarlierTargets = filterValidBacktrackTargets(state, stepNum, verify.backtrackTargetSteps());
             if (verify.backtrackNeeded() && !validEarlierTargets.isEmpty()) {
                 StepLoopStatus btOutcome = handleBacktrackRequest(
@@ -607,8 +672,10 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
                 if (rec.appliedAction() != null) {
                     diffManager.popLastAppliedRecord(csFile, stepNum);
                     state.workingManifest = DiffAndPatchManager.refreshManifestLinesLive(workspaceDir, state.workingManifest, task.file());
+                    refreshCachedExecutedSpansForFile(state, csFile);
                 }
                 state.executedByStep.remove(stepNum);
+                state.noThinkVerifiedSteps.remove(stepNum);
                 isFixPass = true;
                 isBlamed = true;
                 prevFaultyDiff = boundDiffOnHunkBoundary(rec.file(), rec.stepDiff(), budgets.getMaxFeedbackContextChars());
@@ -656,12 +723,15 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
                 System.out.println("\n=== STEP " + stepNum + " CURRENT DIFF ===\n"
                         + (rec.stepDiff().isBlank() ? "(No diff generated)" : rec.stepDiff()));
 
+                MidStepSnapshot gateSnap = new MidStepSnapshot(
+                        stepNum, true, stepVerifyAttempt, stepMaxVerifyAttempts,
+                        List.copyOf(stepVerifyStateHistory), consecutiveCycleHits, antiCycleNote,
+                        latestStepVerifierFeedback, movedFromCanceled, prevFaultyDiff, prevBlamedPatchKey,
+                        isBlamed, isFixPass);
+                state.activeMidStep = gateSnap;
                 publishCheckpoint(state,
                         String.format("Awaiting Verify Limit Gate on Step %d (%d attempt(s))", stepNum, stepVerifyAttempt),
-                        new MidStepSnapshot(stepNum, true, stepVerifyAttempt, stepMaxVerifyAttempts,
-                                List.copyOf(stepVerifyStateHistory), consecutiveCycleHits, antiCycleNote,
-                                latestStepVerifierFeedback, movedFromCanceled, prevFaultyDiff, prevBlamedPatchKey,
-                                isBlamed, isFixPass));
+                        gateSnap, null);
 
                 InteractionController.VerifyLimitDecision limitDecision =
                         interaction.awaitVerifyLimitGate("Step " + stepNum + " (" + task.file() + " :: " + task.targetName() + ")", stepVerifyAttempt);
@@ -701,8 +771,10 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
             if (rec.appliedAction() != null) {
                 diffManager.popLastAppliedRecord(csFile, stepNum);
                 state.workingManifest = DiffAndPatchManager.refreshManifestLinesLive(workspaceDir, state.workingManifest, task.file());
+                refreshCachedExecutedSpansForFile(state, csFile);
             }
             state.executedByStep.remove(stepNum);
+            state.noThinkVerifiedSteps.remove(stepNum);
 
             recordPriorMistake(state.priorMistakesByStep, stepNum, combinedFeedbackText);
             isFixPass = true;
@@ -713,72 +785,122 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
                     : "";
             latestStepVerifierFeedback = combinedFeedbackText;
 
+            MidStepSnapshot retrySnap = new MidStepSnapshot(
+                    stepNum, false, stepVerifyAttempt, stepMaxVerifyAttempts,
+                    List.copyOf(stepVerifyStateHistory), consecutiveCycleHits, antiCycleNote,
+                    latestStepVerifierFeedback, movedFromCanceled, prevFaultyDiff, prevBlamedPatchKey,
+                    isBlamed, isFixPass);
+            state.activeMidStep = retrySnap;
             publishCheckpoint(state,
                     String.format("Retrying Step %d after verify failure (attempt %d/%d)",
                             stepNum, stepVerifyAttempt + 1, stepMaxVerifyAttempts),
-                    new MidStepSnapshot(stepNum, false, stepVerifyAttempt, stepMaxVerifyAttempts,
-                            List.copyOf(stepVerifyStateHistory), consecutiveCycleHits, antiCycleNote,
-                            latestStepVerifierFeedback, movedFromCanceled, prevFaultyDiff, prevBlamedPatchKey,
-                            isBlamed, isFixPass));
+                    retrySnap, null);
         }
     }
 
     // =========================================================================
-    // ISOLATED NON-CASCADING PER-STEP REFINEMENT (DIRECTLY UPDATES STEP DIFF)
+    // ISOLATED IN-PLACE STEP REFINEMENT (WITH FULL MID-REFINEMENT CHECKPOINTING)
     // =========================================================================
 
-    private void runIsolatedStepRefinement(StageState state, int stepNum, String stepSpecificGuidance) throws IOException {
+    private StepLoopStatus runIsolatedStepRefinement(StageState state, int stepNum, String initialGuidance) throws IOException {
         PlanStage.PlannedTask task = state.taskByStep.get(stepNum);
         ExecuteStep.ExecutedStepRecord existingRec = state.executedByStep.get(stepNum);
-        if (task == null || existingRec == null || stepSpecificGuidance == null || stepSpecificGuidance.isBlank()) {
-            return;
+        if (task == null || existingRec == null || initialGuidance == null || initialGuidance.isBlank()) {
+            return StepLoopStatus.PASSED;
         }
 
         Path csFile = workspaceDir.resolve(task.file()).toAbsolutePath().normalize();
-        String verifyDeltaGuidance = "Refinement delta applied to existing Step " + stepNum + " code on disk: "
-                + stepSpecificGuidance
-                + " (Other parts of Step " + stepNum + "'s goal already exist on disk outside this delta; "
-                + "verify that this delta accurately implements the requested change, matches the revised STEP GOAL, and adds nothing extra.)";
-
+        String stepSpecificGuidance = initialGuidance;
         int maxVerifyAttempts = limits.getMaxVerifyIterations();
         int verifyAttempt = 0;
         String latestVerifierFeedback = "";
         String prevFaultyDiff = "";
         String prevBlamedKey = "";
         boolean retryPass = false;
+        boolean resumeAtVerify = false;
+        ExecuteStep.ExecutedStepRecord resumedRefinedRec = null;
 
-        System.out.printf("%n[Direct Non-Cascading Refinement — Step %d] %s :: %s%n  Guidance: %s%n",
+        if (state.resumedMidRefinement != null && state.resumedMidRefinement.stepNumber() == stepNum) {
+            MidRefinementSnapshot mr = state.resumedMidRefinement;
+            state.resumedMidRefinement = null;
+            maxVerifyAttempts = Math.max(1, mr.maxVerifyAttempts());
+            verifyAttempt = Math.max(0, mr.verifyAttempt());
+            retryPass = mr.retryPass();
+            if (mr.stepSpecificGuidance() != null && !mr.stepSpecificGuidance().isBlank()) {
+                stepSpecificGuidance = mr.stepSpecificGuidance();
+            }
+            latestVerifierFeedback = mr.latestVerifierFeedback();
+            prevFaultyDiff = mr.prevFaultyDiff();
+            prevBlamedKey = mr.prevBlamedKey();
+            resumedRefinedRec = mr.lastRefinedRec();
+            resumeAtVerify = mr.awaitingVerify() && resumedRefinedRec != null;
+            System.out.printf("  [Resume] Continuing in-place refinement for Step %d at %s (attempt %d/%d).%n",
+                    stepNum,
+                    resumeAtVerify ? "semantic verification of already-applied refinement diff" : "code generation",
+                    resumeAtVerify ? verifyAttempt : (verifyAttempt + 1),
+                    maxVerifyAttempts);
+        }
+
+        String verifyDeltaGuidance = buildRefinementVerifyGuidance(stepNum, stepSpecificGuidance);
+
+        System.out.printf("%n[In-Place Refinement (No Revert) — Step %d] %s :: %s%n  Guidance: %s%n",
                 stepNum, task.file(), task.targetName(), stepSpecificGuidance);
 
         while (true) {
-            verifyAttempt++;
-            DiffAndPatchManager.LiveLineSpan liveOwnedSpan =
-                    diffManager.getLiveSpanOfAppliedStep(csFile, stepNum).orElse(null);
+            ExecuteStep.ExecutedStepRecord refinedRec;
 
-            ExecuteStep.StepFailureFeedback fb = new ExecuteStep.StepFailureFeedback(
-                    retryPass,
-                    retryPass
-                            ? ("Apply this user guidance to Step " + stepNum + "'s existing changes on disk: "
-                               + stepSpecificGuidance + "\nVerifier Fix Required:\n" + latestVerifierFeedback)
-                            : ("Apply ONLY this user guidance directly onto Step " + stepNum
-                               + "'s existing changes on disk without touching unrelated code:\n" + stepSpecificGuidance
-                               + (existingRec.stepDiff().isBlank() ? ""
-                                  : "\nCurrent Step " + stepNum + " Diff on Disk:\n"
-                                    + boundDiffOnHunkBoundary(existingRec.file(), existingRec.stepDiff(), budgets.getMaxFeedbackContextChars()))),
-                    prevFaultyDiff,
-                    prevBlamedKey,
-                    List.copyOf(state.priorMistakesByStep.getOrDefault(stepNum, Collections.emptyList())),
-                    "");
+            if (resumeAtVerify) {
+                resumeAtVerify = false;
+                if (verifyAttempt <= 0) verifyAttempt = 1;
+                refinedRec = resumedRefinedRec;
+                resumedRefinedRec = null;
+            } else {
+                verifyAttempt++;
 
-            ExecuteStep.ExecutedStepRecord refinedRec = executeTaskWithRecovery(
-                    state, task, stepSpecificGuidance, fb, true, true, liveOwnedSpan);
+                publishCheckpoint(state,
+                        String.format("Refining Step %d in-place (%s :: %s, attempt %d/%d)",
+                                stepNum, task.file(), task.targetName(), verifyAttempt, maxVerifyAttempts),
+                        state.activeMidStep,
+                        new MidRefinementSnapshot(stepNum, false, verifyAttempt - 1, maxVerifyAttempts, retryPass,
+                                stepSpecificGuidance, latestVerifierFeedback, prevFaultyDiff, prevBlamedKey, null));
 
-            if (refinedRec.appliedAction() == null) {
-                System.out.printf("  -> [Step %d Refinement] No additional code edit needed.%n", stepNum);
-                return;
+                DiffAndPatchManager.LiveLineSpan liveOwnedSpan =
+                        diffManager.getLiveSpanOfAppliedStep(csFile, stepNum).orElse(null);
+
+                ExecuteStep.StepFailureFeedback fb = new ExecuteStep.StepFailureFeedback(
+                        retryPass,
+                        retryPass
+                                ? ("Apply this user guidance to Step " + stepNum + "'s existing changes on disk: "
+                                   + stepSpecificGuidance + "\nVerifier Fix Required:\n" + latestVerifierFeedback)
+                                : ("Apply ONLY this user guidance directly onto Step " + stepNum
+                                   + "'s existing changes on disk without touching unrelated code:\n" + stepSpecificGuidance
+                                   + (existingRec.stepDiff().isBlank() ? ""
+                                      : "\nCurrent Step " + stepNum + " Diff on Disk:\n"
+                                        + boundDiffOnHunkBoundary(existingRec.file(), existingRec.stepDiff(), budgets.getMaxFeedbackContextChars()))),
+                        prevFaultyDiff,
+                        prevBlamedKey,
+                        List.copyOf(state.priorMistakesByStep.getOrDefault(stepNum, Collections.emptyList())),
+                        "");
+
+                refinedRec = executeTaskWithRecovery(
+                        state, task, stepSpecificGuidance, fb, true, true, liveOwnedSpan);
+
+                if (refinedRec.appliedAction() == null) {
+                    System.out.printf("  -> [Step %d Refinement] No additional code edit needed.%n", stepNum);
+                    return StepLoopStatus.PASSED;
+                }
+
+                state.workingManifest = syncWorkingManifestAfterApply(state.workingManifest, refinedRec);
+                refreshCachedExecutedSpansForFile(state, csFile);
             }
 
-            state.workingManifest = syncWorkingManifestAfterApply(state.workingManifest, refinedRec);
+            // Publish checkpoint BEFORE VerifyStep so an interrupt resumes straight at VerifyStep (never double-applying)
+            publishCheckpoint(state,
+                    String.format("Verifying in-place refinement for Step %d (%s :: %s, attempt %d/%d)",
+                            stepNum, task.file(), task.targetName(), verifyAttempt, maxVerifyAttempts),
+                    state.activeMidStep,
+                    new MidRefinementSnapshot(stepNum, true, verifyAttempt, maxVerifyAttempts, retryPass,
+                            stepSpecificGuidance, latestVerifierFeedback, prevFaultyDiff, prevBlamedKey, refinedRec));
 
             System.out.printf("  [Step %d Refinement Verify %d/%d] Verifying updated diff satisfies guidance & nothing extra (think)...%n",
                     stepNum, verifyAttempt, maxVerifyAttempts);
@@ -786,22 +908,39 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
             VerifyStep.StepVerifyResult verify = verifySingleStepWithRecovery(
                     state, task, refinedRec, verifyDeltaGuidance, "");
 
+            if (verify.fellBackToNoThink()) {
+                System.out.printf("  [WARNING] Step %d refinement VerifyStep hit maxReasoningChunks and fell back to no-think mode (verdict=%s).%n",
+                        stepNum, verify.passed() ? "PASSED" : "FAILED");
+            }
+
             if (verify.passed()) {
+                if (verify.fellBackToNoThink()) {
+                    state.noThinkVerifiedSteps.add(stepNum);
+                } else {
+                    state.noThinkVerifiedSteps.remove(stepNum);
+                }
                 String combinedStepDiff = existingRec.stepDiff().isBlank()
                         ? refinedRec.stepDiff()
                         : (existingRec.stepDiff() + "\n" + refinedRec.stepDiff());
                 String combinedSigs = Utils.mergeCsvTokens(existingRec.implementedSignatures(), refinedRec.implementedSignatures());
+                DiffAndPatchManager.LiveLineSpan liveSpan = diffManager.getLiveSpanOfAppliedStep(csFile, stepNum).orElse(null);
+                int liveStart = liveSpan != null ? liveSpan.startLine() : refinedRec.startLine();
+                int liveEnd = liveSpan != null ? liveSpan.endLine() : refinedRec.endLine();
+
                 state.executedByStep.put(stepNum, new ExecuteStep.ExecutedStepRecord(
                         stepNum, refinedRec.file(), refinedRec.targetName(),
                         refinedRec.actionLabel(), refinedRec.appliedAction(),
-                        refinedRec.startLine(), refinedRec.endLine(),
+                        liveStart, liveEnd,
                         refinedRec.appliedAnchorLine(), refinedRec.appliedDelta(),
                         refinedRec.summaryBullet(), combinedSigs,
                         combinedStepDiff, refinedRec.generatedCode(),
                         false, false, Collections.emptySet(), ""));
-                System.out.printf("  -> [Step %d Refinement PASSED] %s%n",
-                        stepNum, verify.summary().isBlank() ? "Guidance applied cleanly." : verify.summary());
-                return;
+                refreshCachedExecutedSpansForFile(state, csFile);
+                System.out.printf("  -> [Step %d Refinement PASSED%s] %s%n",
+                        stepNum,
+                        verify.fellBackToNoThink() ? " (NO-THINK FALLBACK)" : "",
+                        verify.summary().isBlank() ? "Guidance applied cleanly." : verify.summary());
+                return StepLoopStatus.PASSED;
             }
 
             String feedbackText = VerifyStep.buildStepVerifyFeedbackText(verify);
@@ -811,36 +950,83 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
 
             if (verifyAttempt >= maxVerifyAttempts) {
                 System.out.println("\n=== STEP " + stepNum + " REFINEMENT DIFF ===\n" + refinedRec.stepDiff());
+                publishCheckpoint(state,
+                        String.format("Awaiting Verify Limit Gate on Step %d Refinement (%d attempt(s))", stepNum, verifyAttempt),
+                        state.activeMidStep,
+                        new MidRefinementSnapshot(stepNum, true, verifyAttempt, maxVerifyAttempts, retryPass,
+                                stepSpecificGuidance, latestVerifierFeedback, prevFaultyDiff, prevBlamedKey, refinedRec));
+
                 InteractionController.VerifyLimitDecision limitDecision =
                         interaction.awaitVerifyLimitGate("Step " + stepNum + " Refinement", verifyAttempt);
                 if (limitDecision.type() == InteractionController.VerifyLimitType.REVERT) {
                     diffManager.popLastAppliedRecord(csFile, stepNum);
                     state.workingManifest = DiffAndPatchManager.refreshManifestLinesLive(workspaceDir, state.workingManifest, task.file());
+                    refreshCachedExecutedSpansForFile(state, csFile);
+                    publishCheckpoint(state,
+                            "Reverted failed refinement attempt for Step " + stepNum,
+                            state.activeMidStep, null);
                     System.out.println("  [Notice] Reverted failed refinement attempt for Step " + stepNum + "; prior accepted changes preserved.");
-                    return;
+                    return StepLoopStatus.PASSED;
                 }
                 if (limitDecision.type() == InteractionController.VerifyLimitType.KEEP_AND_EXIT) {
-                    return;
+                    return StepLoopStatus.ABORT_KEEP;
                 }
                 maxVerifyAttempts = Math.max(maxVerifyAttempts, verifyAttempt) + limitDecision.extraIterations();
                 if (limitDecision.feedback() != null && !limitDecision.feedback().isBlank()) {
                     stepSpecificGuidance = stepSpecificGuidance + "\n" + limitDecision.feedback().trim();
-                    verifyDeltaGuidance = "Refinement delta applied to existing Step " + stepNum + " code on disk: "
-                            + stepSpecificGuidance
-                            + " (Other parts of Step " + stepNum + "'s goal already exist on disk outside this delta; "
-                            + "verify that this delta accurately implements the requested change, matches the revised STEP GOAL, and adds nothing extra.)";
+                    verifyDeltaGuidance = buildRefinementVerifyGuidance(stepNum, stepSpecificGuidance);
                 }
             }
 
             // Undo ONLY this failed refinement attempt (keeps Step `stepNum`'s prior accepted diff & all other steps intact)
             diffManager.popLastAppliedRecord(csFile, stepNum);
             state.workingManifest = DiffAndPatchManager.refreshManifestLinesLive(workspaceDir, state.workingManifest, task.file());
+            refreshCachedExecutedSpansForFile(state, csFile);
 
             recordPriorMistake(state.priorMistakesByStep, stepNum, feedbackText);
             retryPass = true;
             latestVerifierFeedback = feedbackText;
             prevFaultyDiff = boundDiffOnHunkBoundary(refinedRec.file(), refinedRec.stepDiff(), budgets.getMaxFeedbackContextChars());
             prevBlamedKey = ExecuteStep.buildPatchKey(refinedRec.appliedAction(), refinedRec.startLine(), refinedRec.endLine(), refinedRec.generatedCode());
+
+            publishCheckpoint(state,
+                    String.format("Retrying in-place refinement for Step %d (attempt %d/%d)",
+                            stepNum, verifyAttempt + 1, maxVerifyAttempts),
+                    state.activeMidStep,
+                    new MidRefinementSnapshot(stepNum, false, verifyAttempt, maxVerifyAttempts, true,
+                            stepSpecificGuidance, latestVerifierFeedback, prevFaultyDiff, prevBlamedKey, null));
+        }
+    }
+
+    private String buildRefinementVerifyGuidance(int stepNum, String stepSpecificGuidance) {
+        return "Refinement delta applied to existing Step " + stepNum + " code on disk: "
+                + stepSpecificGuidance
+                + " (Other parts of Step " + stepNum + "'s goal already exist on disk outside this delta; "
+                + "verify that this delta accurately implements the requested change, matches the revised STEP GOAL, and adds nothing extra.)";
+    }
+
+    private void refreshCachedExecutedSpansForFile(StageState state, Path csFile) {
+        if (csFile == null || state == null) return;
+        String targetFileName = csFile.getFileName().toString();
+        for (var entry : new ArrayList<>(state.executedByStep.entrySet())) {
+            ExecuteStep.ExecutedStepRecord rec = entry.getValue();
+            if (rec == null || !rec.file().equalsIgnoreCase(targetFileName)) continue;
+            Optional<DiffAndPatchManager.LiveLineSpan> liveSpan =
+                    diffManager.getLiveSpanOfAppliedStep(csFile, rec.stepNumber());
+            if (liveSpan.isPresent()) {
+                DiffAndPatchManager.LiveLineSpan sp = liveSpan.get();
+                if (sp.startLine() != rec.startLine() || sp.endLine() != rec.endLine()) {
+                    state.executedByStep.put(rec.stepNumber(), new ExecuteStep.ExecutedStepRecord(
+                            rec.stepNumber(), rec.file(), rec.targetName(),
+                            rec.actionLabel(), rec.appliedAction(),
+                            sp.startLine(), sp.endLine(),
+                            rec.appliedAnchorLine(), rec.appliedDelta(),
+                            rec.summaryBullet(), rec.implementedSignatures(),
+                            rec.stepDiff(), rec.generatedCode(),
+                            rec.stalledOnRepeatedPatch(), rec.backtrackRequested(),
+                            rec.backtrackTargetSteps(), rec.backtrackReason()));
+                }
+            }
         }
     }
 
@@ -912,7 +1098,7 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
             return StepLoopStatus.PASSED;
         }
 
-        // Deterministically preview all intermediate/dependent steps that would also roll back (0 LLM calls)
+        // Preview physically colliding steps + potentially impacted downstream steps (0 LLM calls)
         Set<Integer> dependentSteps = computeDependentStepsForBacktrack(state, targetEarlier, currentStepNum);
 
         InteractionController.BacktrackDecision decision = interaction.awaitBacktrackApprovalGate(
@@ -950,12 +1136,13 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
             }
         }
 
-        // User approved revert ('y' or 'c'): undo current step attempt if applied, then selectively roll back earlier + dependent steps
         if (currentRecWasApplied && currentRec != null && currentRec.appliedAction() != null) {
             Path curFile = workspaceDir.resolve(currentTask.file()).toAbsolutePath().normalize();
             diffManager.popLastAppliedRecord(curFile, currentStepNum);
             state.executedByStep.remove(currentStepNum);
+            state.noThinkVerifiedSteps.remove(currentStepNum);
             state.workingManifest = DiffAndPatchManager.refreshManifestLinesLive(workspaceDir, state.workingManifest, currentTask.file());
+            refreshCachedExecutedSpansForFile(state, curFile);
         }
 
         Set<Integer> toRollback = new LinkedHashSet<>(targetEarlier);
@@ -982,12 +1169,12 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
             }
         }
 
-        Set<Integer> actuallyRolledBack = performSelectiveRelatedRollback(state, toRollback);
+        Set<Integer> actuallyRolledBack = performSelectivePhysicalRollback(state, toRollback);
         refreshManifestForSteps(state, actuallyRolledBack);
 
         state.pendingSteps.addAll(actuallyRolledBack);
         state.pendingSteps.add(currentStepNum);
-        int resumeStep = nextPendingStepNumber(state);
+        int resumeStep = nextPendingWorkStepNumber(state);
         System.out.println("  [Backtrack Approved] Rolled back step(s) " + actuallyRolledBack
                 + ". Resuming chronological execution from Step " + resumeStep + ".");
         return StepLoopStatus.BACKTRACKED;
@@ -1009,7 +1196,7 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
     }
 
     // =========================================================================
-    // FEEDBACK UNDERSTANDING & CASCADE ANALYSIS (VERIFY PASSED / LIMIT GATES)
+    // SCOPED FEEDBACK UNDERSTANDING & 4-LEVEL SELECTIVE IMPACT EVALUATION
     // =========================================================================
 
     private FeedbackFlowResult handleUserFeedbackFlow(
@@ -1023,269 +1210,275 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
         }
 
         while (true) {
-            System.out.println("\n  [Feedback Understanding] Analyzing user guidance for per-step scope and potential cascades (think)...");
+            System.out.println("\n  [Feedback Understanding] Evaluating per-step impact against applied changes (think)...");
             FeedbackAnalysis analysis = understandUserFeedbackWithRecovery(state, currentGuidance, activeLimitStepNum);
 
-            // Deterministically verify whether modifying/canceling/splicing steps would physically or transitively cascade
-            DeterministicCascadeResult detCascade = detectDeterministicCascades(state, analysis, activeLimitStepNum);
+            if (analysis.fellBackToNoThink()) {
+                System.out.println("  [WARNING] Feedback Understanding hit maxReasoningChunks and fell back to no-think mode. Review the impact breakdown carefully.");
+            }
+
+            Set<Integer> validCancels = new LinkedHashSet<>();
+            for (int c : analysis.cancelSteps()) {
+                if (state.taskByStep.containsKey(c) || state.executedByStep.containsKey(c)) {
+                    validCancels.add(c);
+                }
+            }
 
             Set<Integer> mentioned = new LinkedHashSet<>(analysis.mentionedSteps());
-            mentioned.addAll(analysis.cancelSteps());
+            mentioned.addAll(validCancels);
+            mentioned.addAll(analysis.inPlaceRefineSteps());
+            mentioned.addAll(analysis.revertAndReapplySteps());
             mentioned.addAll(analysis.perStepGuidance().keySet());
             mentioned.retainAll(state.taskByStep.keySet());
 
-            Set<Integer> allCascaded = new LinkedHashSet<>();
-            for (int cs : analysis.llmCascadeSteps()) {
-                if (state.executedByStep.containsKey(cs) && !mentioned.contains(cs)) {
-                    allCascaded.add(cs);
+            // Build 4-level sets strictly among applied steps (and pending/active tasks)
+            Set<Integer> revertAndReapply = new LinkedHashSet<>(analysis.revertAndReapplySteps());
+            revertAndReapply.retainAll(state.executedByStep.keySet());
+            revertAndReapply.removeAll(validCancels);
+
+            Set<Integer> inPlaceRefine = new LinkedHashSet<>(analysis.inPlaceRefineSteps());
+            inPlaceRefine.retainAll(state.executedByStep.keySet());
+            inPlaceRefine.removeAll(validCancels);
+            inPlaceRefine.removeAll(revertAndReapply);
+
+            // Any mentioned executed step not explicitly placed in REVERT or CANCEL defaults to IN_PLACE_REFINE
+            for (int m : mentioned) {
+                if (state.executedByStep.containsKey(m)
+                        && !validCancels.contains(m)
+                        && !revertAndReapply.contains(m)) {
+                    inPlaceRefine.add(m);
                 }
             }
-            allCascaded.addAll(detCascade.cascadedSteps());
 
-            boolean hasCascade = analysis.llmDetectedCascade()
-                    || !allCascaded.isEmpty()
-                    || !detCascade.reasons().isEmpty();
+            // ONLY dry-run physical removal for steps actually marked REVERT_AND_REAPPLY or CANCEL_AND_DROP (0 false cascades on IN_PLACE_REFINE)
+            PhysicalRollbackCheckResult physicalCheck = detectDeterministicPhysicalRollbacks(
+                    state, revertAndReapply, validCancels, inPlaceRefine, activeLimitStepNum);
 
-            if (!hasCascade) {
-                Set<Integer> stepsToModifyInPlan = new LinkedHashSet<>(analysis.perStepGuidance().keySet());
-                stepsToModifyInPlan.addAll(mentioned);
-                stepsToModifyInPlan.removeAll(analysis.cancelSteps());
-                stepsToModifyInPlan.retainAll(state.taskByStep.keySet());
-
-                Set<Integer> validCancels = new LinkedHashSet<>();
-                for (int c : analysis.cancelSteps()) {
-                    if (state.taskByStep.containsKey(c)) validCancels.add(c);
-                }
-
-                Map<Integer, String> guidanceByStep = new LinkedHashMap<>();
-                for (int s : stepsToModifyInPlan) {
-                    guidanceByStep.put(s, analysis.perStepGuidance().getOrDefault(s, currentGuidance));
-                }
-
-                PlanValidationResult planVal = proposeAndValidatePlanRevision(
-                        state, stepsToModifyInPlan, guidanceByStep, validCancels, analysis.extraTasks(),
-                        currentGuidance, analysis.updatedExactNames(), analysis.updatedContractSummary());
-
-                if (planVal.decisionType() == InteractionController.PlanRevisionDecisionType.CANCEL) {
-                    System.out.println("  [Feedback Canceled] Current plan and files remain untouched.");
-                    return new FeedbackFlowResult(FeedbackFlowStatus.CANCELED, "");
-                }
-                if (planVal.decisionType() == InteractionController.PlanRevisionDecisionType.REVISE_GUIDANCE) {
-                    currentGuidance = planVal.revisedGuidance().trim();
-                    System.out.println("  [Feedback Revised] Re-analyzing updated guidance against untouched current diffs...");
-                    continue;
-                }
-
-                ProposedPlanRevision approved = planVal.approvedRevision();
-                commitApprovedPlanUpdatesToTasksAndContract(state, approved);
-
-                String currentStepDirectGuidance = "";
-                Set<Integer> stepsToRefine = new LinkedHashSet<>(stepsToModifyInPlan);
-                stepsToRefine.retainAll(state.executedByStep.keySet());
-
-                if (activeLimitStepNum > 0 && stepsToRefine.contains(activeLimitStepNum)) {
-                    // Guidance is now integrated directly into Step `activeLimitStepNum`'s PlannedTask; clear stale side guidance
-                    state.stepUserGuidance.remove(activeLimitStepNum);
-                    stepsToRefine.remove(activeLimitStepNum);
-                }
-
-                if (!approved.cancelSteps().isEmpty()) {
-                    Set<Integer> rolled = performSelectiveRelatedRollback(state, approved.cancelSteps());
-                    refreshManifestForSteps(state, rolled);
-                    dropCanceledSteps(state, approved.cancelSteps());
-                }
-
-                if (!stepsToRefine.isEmpty()) {
-                    System.out.println("  [Feedback Understanding] Guidance integrated into plan (non-cascading). Refining step(s) "
-                            + stepsToRefine + " directly on their live diffs without touching other steps.");
-                    for (int s : stepsToRefine) {
-                        String g = guidanceByStep.getOrDefault(s, currentGuidance);
-                        state.pendingRefinements.put(s, g);
-                    }
-                    publishCheckpoint(state, "Queued non-cascading refinements for step(s) " + stepsToRefine, null);
-                    while (!state.pendingRefinements.isEmpty()) {
-                        int s = nextPendingRefinementStep(state);
-                        String g = state.pendingRefinements.get(s);
-                        if (g != null) {
-                            runIsolatedStepRefinement(state, s, g);
-                        }
-                        state.pendingRefinements.remove(s);
-                        publishCheckpoint(state, "Completed non-cascading refinement for Step " + s, null);
-                    }
-                }
-
-                if (!approved.extraTasks().isEmpty()) {
-                    List<PlanStage.PlannedTask> spliced = addExtraTasksToState(state, approved.extraTasks());
-                    System.out.println("  [Feedback Understanding] Spliced " + spliced.size()
-                            + " new task(s) chronologically into active plan for execution & verification.");
-                    // If a new task was spliced before the active limit step, undo the active step's failed on-disk attempt first
-                    if (activeLimitStepNum > 0) {
-                        int nextPending = nextPendingStepNumber(state);
-                        if (nextPending > 0 && nextPending != activeLimitStepNum) {
-                            ExecuteStep.ExecutedStepRecord failedRec = state.executedByStep.remove(activeLimitStepNum);
-                            if (failedRec != null) {
-                                if (failedRec.appliedAction() != null) {
-                                    Path activeFile = workspaceDir.resolve(failedRec.file()).toAbsolutePath().normalize();
-                                    diffManager.popLastAppliedRecord(activeFile, activeLimitStepNum);
-                                    state.workingManifest = DiffAndPatchManager.refreshManifestLinesLive(
-                                            workspaceDir, state.workingManifest, failedRec.file());
-                                }
-                                if (!failedRec.stepDiff().isBlank()) {
-                                    state.previousFaultyDiffByStep.put(activeLimitStepNum,
-                                            boundDiffOnHunkBoundary(failedRec.file(), failedRec.stepDiff(), budgets.getMaxFeedbackContextChars()));
-                                }
-                                if (failedRec.appliedAction() != null && failedRec.generatedCode() != null) {
-                                    state.previousBlamedPatchKeyByStep.put(activeLimitStepNum,
-                                            ExecuteStep.buildPatchKey(failedRec.appliedAction(), failedRec.startLine(), failedRec.endLine(), failedRec.generatedCode()));
-                                }
-                            }
-                            if (state.taskByStep.containsKey(activeLimitStepNum)) {
-                                state.pendingSteps.add(activeLimitStepNum);
-                            }
-                            publishCheckpoint(state, "Spliced new task Step " + nextPending + " before Step " + activeLimitStepNum, null);
-                            return new FeedbackFlowResult(FeedbackFlowStatus.REQUEUED_CASCADE, "");
-                        }
-                    }
-                }
-
-                publishCheckpoint(state, "Applied approved non-cascading plan update", null);
-                return new FeedbackFlowResult(FeedbackFlowStatus.APPLIED_NON_CASCADING, currentStepDirectGuidance);
+            if (!physicalCheck.physicalCollisionSteps().isEmpty()) {
+                revertAndReapply.addAll(physicalCheck.physicalCollisionSteps());
+                inPlaceRefine.removeAll(physicalCheck.physicalCollisionSteps());
             }
 
-            // Cascading path: warn the user with full reasons and validate before changing any files
-            StringBuilder reasonSb = new StringBuilder();
-            if (!analysis.llmCascadeReason().isBlank()) {
-                reasonSb.append("- Semantic impact: ").append(analysis.llmCascadeReason().trim()).append("\n");
-            }
-            for (String r : detCascade.reasons()) {
-                reasonSb.append("- ").append(r).append("\n");
+            Set<Integer> keepUntouched = new LinkedHashSet<>();
+            for (PlanStage.PlannedTask t : state.activeTasks) {
+                int s = t.stepNumber();
+                if (state.executedByStep.containsKey(s)
+                        && !validCancels.contains(s)
+                        && !revertAndReapply.contains(s)
+                        && !inPlaceRefine.contains(s)) {
+                    keepUntouched.add(s);
+                }
             }
 
-            InteractionController.CascadeDecision decision = interaction.awaitCascadeConfirmationGate(
-                    mentioned, allCascaded, reasonSb.toString().trim());
+            // Identify whether any step outside directly mentioned steps must be reverted (or any physical hunk collision occurred)
+            Set<Integer> unexpectedReverts = new LinkedHashSet<>(revertAndReapply);
+            unexpectedReverts.removeAll(analysis.mentionedSteps());
+            if (activeLimitStepNum > 0) {
+                unexpectedReverts.remove(activeLimitStepNum);
+            }
+            boolean needsRollbackWarningGate = !unexpectedReverts.isEmpty()
+                    || !physicalCheck.physicalCollisionSteps().isEmpty();
 
-            switch (decision.type()) {
-                case CANCEL -> {
+            if (needsRollbackWarningGate) {
+                StringBuilder reasonSb = new StringBuilder();
+                if (!analysis.revertReason().isBlank()) {
+                    reasonSb.append("- Semantic impact: ").append(analysis.revertReason().trim()).append("\n");
+                }
+                for (String r : physicalCheck.physicalReasons()) {
+                    reasonSb.append("- Physical hunk dependency: ").append(r).append("\n");
+                }
+                for (String adv : physicalCheck.advisoryNotes()) {
+                    reasonSb.append("- Advisory: ").append(adv).append("\n");
+                }
+
+                InteractionController.CascadeDecision decision = interaction.awaitCascadeConfirmationGate(
+                        mentioned,
+                        keepUntouched,
+                        inPlaceRefine,
+                        revertAndReapply,
+                        validCancels,
+                        analysis.extraTasks().size(),
+                        reasonSb.toString().trim());
+
+                if (decision.type() == InteractionController.CascadeDecisionType.CANCEL) {
                     System.out.println("  [Feedback Canceled] Current file changes remain untouched.");
                     return new FeedbackFlowResult(FeedbackFlowStatus.CANCELED, "");
                 }
-                case CHANGE_GUIDANCE -> {
+                if (decision.type() == InteractionController.CascadeDecisionType.CHANGE_GUIDANCE) {
                     currentGuidance = decision.revisedGuidance().trim();
                     System.out.println("  [Feedback Revised] Re-analyzing updated guidance against untouched current diffs...");
+                    continue;
                 }
-                case PROCEED -> {
-                    Set<Integer> stepsToCancel = new LinkedHashSet<>();
-                    for (int c : analysis.cancelSteps()) {
-                        if (state.taskByStep.containsKey(c) || state.executedByStep.containsKey(c)) {
-                            stepsToCancel.add(c);
-                        }
-                    }
-
-                    Set<Integer> stepsToModifyInPlan = new LinkedHashSet<>(mentioned);
-                    stepsToModifyInPlan.addAll(analysis.perStepGuidance().keySet());
-                    stepsToModifyInPlan.addAll(allCascaded);
-                    stepsToModifyInPlan.removeAll(stepsToCancel);
-                    stepsToModifyInPlan.retainAll(state.taskByStep.keySet());
-
-                    Map<Integer, String> guidanceByStep = new LinkedHashMap<>();
-                    for (int s : stepsToModifyInPlan) {
-                        String stepFb = analysis.perStepGuidance().getOrDefault(s, "");
-                        if (stepFb.isBlank() && mentioned.contains(s)) {
-                            stepFb = currentGuidance;
-                        } else if (stepFb.isBlank()) {
-                            stepFb = "Adjust only if needed to align with cascading update: " + currentGuidance;
-                        }
-                        guidanceByStep.put(s, stepFb);
-                    }
-
-                    PlanValidationResult planVal = proposeAndValidatePlanRevision(
-                            state, stepsToModifyInPlan, guidanceByStep, stepsToCancel, analysis.extraTasks(),
-                            currentGuidance, analysis.updatedExactNames(), analysis.updatedContractSummary());
-
-                    if (planVal.decisionType() == InteractionController.PlanRevisionDecisionType.CANCEL) {
-                        System.out.println("  [Feedback Canceled] Current plan and files remain untouched.");
-                        return new FeedbackFlowResult(FeedbackFlowStatus.CANCELED, "");
-                    }
-                    if (planVal.decisionType() == InteractionController.PlanRevisionDecisionType.REVISE_GUIDANCE) {
-                        currentGuidance = planVal.revisedGuidance().trim();
-                        System.out.println("  [Feedback Revised] Re-analyzing updated guidance against untouched current diffs...");
-                        continue;
-                    }
-
-                    ProposedPlanRevision approved = planVal.approvedRevision();
-                    commitApprovedPlanUpdatesToTasksAndContract(state, approved);
-
-                    Set<Integer> toRollback = new LinkedHashSet<>();
-                    toRollback.addAll(stepsToCancel);
-                    for (int m : mentioned) {
-                        if (state.executedByStep.containsKey(m)) toRollback.add(m);
-                    }
-                    toRollback.addAll(allCascaded);
-                    if (activeLimitStepNum > 0 && state.executedByStep.containsKey(activeLimitStepNum)) {
-                        toRollback.add(activeLimitStepNum);
-                    }
-
-                    Map<String, String> canceledDiffsForMigration = new LinkedHashMap<>();
-                    for (int s : toRollback) {
-                        ExecuteStep.ExecutedStepRecord oldRec = state.executedByStep.get(s);
-                        if (oldRec != null && !oldRec.stepDiff().isBlank()) {
-                            state.previousFaultyDiffByStep.put(s,
-                                    boundDiffOnHunkBoundary(oldRec.file(), oldRec.stepDiff(), budgets.getMaxFeedbackContextChars()));
-                            if (stepsToCancel.contains(s)) {
-                                String key = String.format("Canceled Step %d (%s :: %s)",
-                                        oldRec.stepNumber(), oldRec.file(), oldRec.targetName());
-                                canceledDiffsForMigration.put(key, oldRec.stepDiff());
-                            }
-                        }
-                        state.stepUserGuidance.remove(s);
-                        if (mentioned.contains(s) || analysis.perStepGuidance().containsKey(s)) {
-                            state.explicitlyBlamedSteps.add(s);
-                            state.pendingFixContextByStep.put(s,
-                                    "Plan updated per user feedback — implement the revised STEP GOAL cleanly.");
-                        } else if (!analysis.overallSummary().isBlank()) {
-                            state.pendingFixContextByStep.put(s,
-                                    "Re-apply against updated plan/dependencies: " + analysis.overallSummary());
-                        }
-                    }
-
-                    String migrationCtx = formatBoundedMigrationDiffs(canceledDiffsForMigration, budgets.getMaxFeedbackContextChars());
-                    Set<Integer> actuallyRolledBack = performSelectiveRelatedRollback(state, toRollback);
-                    refreshManifestForSteps(state, actuallyRolledBack);
-
-                    if (!stepsToCancel.isEmpty()) {
-                        dropCanceledSteps(state, stepsToCancel);
-                    }
-
-                    List<PlanStage.PlannedTask> addedExtras = addExtraTasksToState(state, approved.extraTasks());
-                    if (!migrationCtx.isBlank()) {
-                        for (PlanStage.PlannedTask extra : addedExtras) {
-                            state.movedFromCanceledByStep.put(extra.stepNumber(), migrationCtx);
-                        }
-                    }
-
-                    for (int s : actuallyRolledBack) {
-                        if (!stepsToCancel.contains(s) && state.taskByStep.containsKey(s)) {
-                            state.pendingSteps.add(s);
-                        }
-                    }
-                    if (activeLimitStepNum > 0 && !stepsToCancel.contains(activeLimitStepNum)
-                            && state.taskByStep.containsKey(activeLimitStepNum)) {
-                        state.pendingSteps.add(activeLimitStepNum);
-                    }
-
-                    int nextStep = nextPendingStepNumber(state);
-                    publishCheckpoint(state,
-                            nextStep < 0
-                                    ? "Committed cascading plan update"
-                                    : ("Committed cascading plan update; queued at Step " + nextStep),
-                            null);
-
-                    System.out.println("  [Cascading Update Queued] Rolled back step(s) " + actuallyRolledBack
-                            + ". Re-executing chronologically from Step "
-                            + (nextStep < 0 ? "N/A" : nextStep) + ".");
-                    return new FeedbackFlowResult(FeedbackFlowStatus.REQUEUED_CASCADE, "");
+            } else {
+                System.out.printf("  [Selective Impact] Keep untouched=%s | Refine in-place (no revert)=%s | Revert & re-apply=%s | Cancel=%s | New extra tasks=%d%n",
+                        keepUntouched.isEmpty() ? "NONE" : keepUntouched,
+                        inPlaceRefine.isEmpty() ? "NONE" : inPlaceRefine,
+                        revertAndReapply.isEmpty() ? "NONE" : revertAndReapply,
+                        validCancels.isEmpty() ? "NONE" : validCancels,
+                        analysis.extraTasks().size());
+                for (String adv : physicalCheck.advisoryNotes()) {
+                    System.out.println("  [Advisory] " + adv);
                 }
             }
+
+            // Steps whose PlannedTask entries should be updated with user guidance
+            Set<Integer> stepsToModifyInPlan = new LinkedHashSet<>();
+            stepsToModifyInPlan.addAll(inPlaceRefine);
+            stepsToModifyInPlan.addAll(revertAndReapply);
+            stepsToModifyInPlan.addAll(analysis.perStepGuidance().keySet());
+            stepsToModifyInPlan.removeAll(validCancels);
+            stepsToModifyInPlan.retainAll(state.taskByStep.keySet());
+
+            Map<Integer, String> guidanceByStep = new LinkedHashMap<>();
+            for (int s : stepsToModifyInPlan) {
+                String g = analysis.perStepGuidance().getOrDefault(s, "");
+                if (g.isBlank()) {
+                    g = revertAndReapply.contains(s)
+                            ? ("Re-apply step cleanly to align with user feedback: " + currentGuidance)
+                            : currentGuidance;
+                }
+                guidanceByStep.put(s, g);
+            }
+
+            PlanValidationResult planVal = proposeAndValidatePlanRevision(
+                    state, stepsToModifyInPlan, guidanceByStep, validCancels, analysis.extraTasks(),
+                    currentGuidance, analysis.updatedExactNames(), analysis.updatedContractSummary());
+
+            if (planVal.decisionType() == InteractionController.PlanRevisionDecisionType.CANCEL) {
+                System.out.println("  [Feedback Canceled] Current plan and files remain untouched.");
+                return new FeedbackFlowResult(FeedbackFlowStatus.CANCELED, "");
+            }
+            if (planVal.decisionType() == InteractionController.PlanRevisionDecisionType.REVISE_GUIDANCE) {
+                currentGuidance = planVal.revisedGuidance().trim();
+                System.out.println("  [Feedback Revised] Re-analyzing updated guidance against untouched current diffs...");
+                continue;
+            }
+
+            ProposedPlanRevision approved = planVal.approvedRevision();
+            commitApprovedPlanUpdatesToTasksAndContract(state, approved);
+
+            // 1. Perform selective physical rollback ONLY for canceled + revertAndReapply steps
+            Set<Integer> toRollback = new LinkedHashSet<>(validCancels);
+            toRollback.addAll(revertAndReapply);
+
+            Map<String, String> canceledDiffsForMigration = new LinkedHashMap<>();
+            for (int s : toRollback) {
+                ExecuteStep.ExecutedStepRecord oldRec = state.executedByStep.get(s);
+                if (oldRec != null && !oldRec.stepDiff().isBlank()) {
+                    state.previousFaultyDiffByStep.put(s,
+                            boundDiffOnHunkBoundary(oldRec.file(), oldRec.stepDiff(), budgets.getMaxFeedbackContextChars()));
+                    if (validCancels.contains(s)) {
+                        String key = String.format("Canceled Step %d (%s :: %s)",
+                                oldRec.stepNumber(), oldRec.file(), oldRec.targetName());
+                        canceledDiffsForMigration.put(key, oldRec.stepDiff());
+                    }
+                }
+                state.stepUserGuidance.remove(s);
+                if (!validCancels.contains(s)) {
+                    state.explicitlyBlamedSteps.add(s);
+                    String stepFixNote = guidanceByStep.getOrDefault(s, "");
+                    state.pendingFixContextByStep.put(s,
+                            stepFixNote.isBlank()
+                                    ? "Plan updated per user feedback — implement the revised STEP GOAL cleanly."
+                                    : ("Plan updated per user feedback: " + stepFixNote));
+                }
+            }
+
+            String migrationCtx = formatBoundedMigrationDiffs(canceledDiffsForMigration, budgets.getMaxFeedbackContextChars());
+            Set<Integer> actuallyRolledBack = toRollback.isEmpty()
+                    ? Collections.emptySet()
+                    : performSelectivePhysicalRollback(state, toRollback);
+            if (!actuallyRolledBack.isEmpty()) {
+                refreshManifestForSteps(state, actuallyRolledBack);
+            }
+
+            if (!validCancels.isEmpty()) {
+                dropCanceledSteps(state, validCancels);
+            }
+
+            // 2. Queue rolled-back non-canceled steps for full chronological re-execution
+            for (int s : actuallyRolledBack) {
+                if (!validCancels.contains(s) && state.taskByStep.containsKey(s)) {
+                    state.pendingSteps.add(s);
+                    state.pendingRefinements.remove(s);
+                    inPlaceRefine.remove(s);
+                }
+            }
+
+            // 3. Queue IN_PLACE_REFINE steps (excluding activeLimitStepNum if it is already mid-retry)
+            for (int s : inPlaceRefine) {
+                if (s == activeLimitStepNum) {
+                    state.stepUserGuidance.remove(activeLimitStepNum);
+                    continue;
+                }
+                if (state.executedByStep.containsKey(s) && state.taskByStep.containsKey(s)) {
+                    state.pendingRefinements.put(s, guidanceByStep.getOrDefault(s, currentGuidance));
+                }
+            }
+
+            // 4. Splice approved EXTRA_TASKS chronologically into activeTasks & pendingSteps
+            List<PlanStage.PlannedTask> addedExtras = addExtraTasksToState(state, approved.extraTasks());
+            if (!migrationCtx.isBlank()) {
+                for (PlanStage.PlannedTask extra : addedExtras) {
+                    state.movedFromCanceledByStep.put(extra.stepNumber(), migrationCtx);
+                }
+            }
+
+            // 5. If called from a Verify Limit Gate on `activeLimitStepNum`, check whether earlier work must run first
+            if (activeLimitStepNum > 0) {
+                int earliestWork = nextPendingWorkStepNumber(state);
+                boolean earlierWorkQueued = earliestWork > 0
+                        && getStepOrderIndex(state, earliestWork) < getStepOrderIndex(state, activeLimitStepNum);
+                boolean activeStepWasRolledBackOrCanceled = actuallyRolledBack.contains(activeLimitStepNum)
+                        || validCancels.contains(activeLimitStepNum);
+
+                if (earlierWorkQueued || activeStepWasRolledBackOrCanceled) {
+                    // Undo activeLimitStepNum's failed attempt if it wasn't already rolled back
+                    if (!actuallyRolledBack.contains(activeLimitStepNum)) {
+                        ExecuteStep.ExecutedStepRecord failedRec = state.executedByStep.remove(activeLimitStepNum);
+                        if (failedRec != null) {
+                            if (failedRec.appliedAction() != null) {
+                                Path activeFile = workspaceDir.resolve(failedRec.file()).toAbsolutePath().normalize();
+                                diffManager.popLastAppliedRecord(activeFile, activeLimitStepNum);
+                                state.workingManifest = DiffAndPatchManager.refreshManifestLinesLive(
+                                        workspaceDir, state.workingManifest, failedRec.file());
+                                refreshCachedExecutedSpansForFile(state, activeFile);
+                            }
+                            if (!failedRec.stepDiff().isBlank()) {
+                                state.previousFaultyDiffByStep.put(activeLimitStepNum,
+                                        boundDiffOnHunkBoundary(failedRec.file(), failedRec.stepDiff(), budgets.getMaxFeedbackContextChars()));
+                            }
+                            if (failedRec.appliedAction() != null && failedRec.generatedCode() != null) {
+                                state.previousBlamedPatchKeyByStep.put(activeLimitStepNum,
+                                        ExecuteStep.buildPatchKey(failedRec.appliedAction(), failedRec.startLine(), failedRec.endLine(), failedRec.generatedCode()));
+                            }
+                        }
+                    }
+                    if (!validCancels.contains(activeLimitStepNum) && state.taskByStep.containsKey(activeLimitStepNum)) {
+                        state.pendingSteps.add(activeLimitStepNum);
+                    }
+                    publishCheckpoint(state,
+                            "Queued selective updates chronologically from Step " + nextPendingWorkStepNumber(state),
+                            null, null);
+                    return new FeedbackFlowResult(FeedbackFlowStatus.REQUEUED_CASCADE, "");
+                }
+
+                publishCheckpoint(state, "Updated Step " + activeLimitStepNum + " plan per user feedback",
+                        state.activeMidStep, null);
+                return new FeedbackFlowResult(FeedbackFlowStatus.APPLIED_NON_CASCADING, "");
+            }
+
+            // Called from Final Verify Gate: returning returns control to runStageLogic's main chronological loop,
+            // which drains pendingSteps and pendingRefinements interleaved in strict activeTasks order.
+            int nextWork = nextPendingWorkStepNumber(state);
+            publishCheckpoint(state,
+                    nextWork < 0
+                            ? "Applied approved feedback update"
+                            : ("Queued selective feedback updates starting at Step " + nextWork),
+                    null, null);
+            return new FeedbackFlowResult(
+                    actuallyRolledBack.isEmpty() ? FeedbackFlowStatus.APPLIED_NON_CASCADING : FeedbackFlowStatus.REQUEUED_CASCADE,
+                    "");
         }
     }
 
@@ -1318,33 +1511,37 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
         Map<String, String> fileDiffs = collectFileDiffMap(state.trackedFiles);
         List<String> hunkChunks = DiffAndPatchManager.chunkDiffsByHunkBoundary(fileDiffs, budgets.getMaxVerifyChunkChars());
         List<String> workspaceFiles = listWorkspaceCsFiles();
+        String compactManifestIndex = Utils.buildCompactManifestIndex(state.workingManifest);
+        String onDemandExistingCode = buildOnDemandExistingCodeContext(state, userFeedback);
 
         String sysPrompt = """
-            Understand USER FEEDBACK against the currently applied steps and live diffs, and determine TWO things:
-            1) Whether the feedback can be applied independently per mentioned step (NO cascades to other steps or between the mentioned steps).
-            2) Whether any change in the feedback would CASCADE (e.g., renaming a symbol/field/method, changing a method signature/visibility/return type, moving logic between files/classes, removing something referenced by another step, splicing a new producer step before an already-executed consumer step, or changing shared state used by other steps).
+            Evaluate USER FEEDBACK strictly against the APPLIED STEPS and CURRENT LIVE DIFFS (plus any explicitly referenced existing code snippets), and classify every affected step into the minimal impact level needed:
+            1) KEEP_UNTOUCHED (omit from IN_PLACE_REFINE, REVERT_AND_REAPPLY, and CANCEL_STEPS): Step is unaffected and stays on disk untouched.
+            2) IN_PLACE_REFINE (NO REVERT): Step's existing diff on disk remains valid and only needs code ADDED to it or a localized in-place tweak (e.g., adding a new statement/parameter/case/wiring line).
+               * CRITICAL RULE: Even if an earlier step is modified, if a future step only needs to ADD code (not remove or rewrite its existing code), classify that future step under IN_PLACE_REFINE (or emit an additive EXTRA_TASK) — NEVER under REVERT_AND_REAPPLY.
+               * If an earlier step itself can be updated purely by adding or locally adjusting its live lines without breaking downstream anchors, classify it under IN_PLACE_REFINE instead of REVERT_AND_REAPPLY.
+            3) REVERT_AND_REAPPLY (ROLLBACK REQUIRED): ONLY for steps whose existing diff lines on disk must be REMOVED or fundamentally rewritten because USER FEEDBACK or an earlier step's modification contradicts/breaks what they already wrote.
+            4) CANCEL_STEPS (REVERT & DROP): ONLY for existing steps that should be permanently dropped or moved to another file/target.
+            5) EXTRA_TASKS (ADDITIVE NEW STEPS): Use when USER FEEDBACK asks for new work on existing untouched code (e.g., symbols listed in RELEVANT WORKSPACE SYMBOLS or REFERENCED EXISTING CODE) or moved work. ALWAYS specify chronological placement via `PLACE: BEFORE_STEP <n>`, `PLACE: AFTER_STEP <n>`, or `PLACE: END`.
             Rules:
             - USER FEEDBACK has highest priority and overrides prior contract details when conflicting.
-            - If the user asks for changes to specific steps (e.g. Steps 3, 4, 5) that are self-contained inside each step and do NOT affect any other step's symbols, signatures, contracts, or behavior, set CAUSES_CASCADE: NO and emit clean per-step guidance under PER_STEP_GUIDANCE for each mentioned step.
-            - If ANY change affects another step (whether another mentioned step or an untouched step), set CAUSES_CASCADE: YES, list the affected steps under CASCADE_STEPS, and explain clearly under CASCADE_REASON why cascades would happen.
-            - Use CANCEL_STEPS only if an existing step's edit should be dropped/moved to another file.
-            - Use EXTRA_TASKS only if brand-new work or moved work in another file/symbol is needed. ALWAYS specify chronological placement for each extra task via `PLACE: BEFORE_STEP <n>`, `PLACE: AFTER_STEP <n>`, or `PLACE: END` so producers execute before consumers.
+            - NEVER revert unrelated or purely additive future steps out of caution — evaluate each step individually.
             - Output plain text ONLY (no ** bold or ### headings).
             Output strictly in this format:
-            THOUGHT: <step-by-step cascade analysis>
+            THOUGHT: <step-by-step evaluation explaining for each affected step whether existing code must be removed/rewritten vs. refined/extended in-place vs. kept untouched>
             MENTIONED_STEPS: <comma-separated existing step integers directly referenced by feedback, or NONE>
+            IN_PLACE_REFINE_STEPS: <comma-separated applied step integers to update/extend in-place WITHOUT reverting, or NONE>
+            REVERT_AND_REAPPLY_STEPS: <comma-separated applied step integers whose existing diff must be reverted & re-applied, or NONE>
             CANCEL_STEPS: <comma-separated existing step integers to revert and drop permanently, or NONE>
-            CAUSES_CASCADE: <YES | NO>
-            CASCADE_STEPS: <comma-separated additional step integers affected by cascades, or NONE>
-            CASCADE_REASON: <concrete explanation of why cascades would occur, or NONE>
+            REVERT_REASON: <concrete reason why each REVERT_AND_REAPPLY / CANCEL step requires rollback, or NONE>
             UPDATED_EXACT_NAMES: <comma-separated any new/renamed identifiers, or NONE>
             UPDATED_CONTRACT_SUMMARY: <updated global constraints summary if changed, or NONE>
             OVERALL_SUMMARY: <1-2 sentence summary of the feedback plan>
             PER_STEP_GUIDANCE:
-            - STEP <n>: <exact self-contained guidance to apply to step n>
+            - STEP <n>: <exact self-contained guidance for every step in IN_PLACE_REFINE_STEPS or REVERT_AND_REAPPLY_STEPS>
             (or NONE)
             EXTRA_TASKS:
-            - PLACE: <BEFORE_STEP n | AFTER_STEP n | END> | ACTION: <MODIFY|INSERT_BEFORE|INSERT_AFTER|CREATE_FILE> | FILE: <File.cs> | TYPE: <FUNCTION|VARIABLE|CLASS|ENUM|SECTION|FILE> | TARGET: <ExactCSharpSymbol> | ANCHOR: <exact #region/using/statement marker or NONE> | DEPS: <comma-separated File.cs::SymbolName or NONE> | GOAL: <complete explicit edit>
+            - PLACE: <BEFORE_STEP n | AFTER_STEP n | END> | ACTION: <MODIFY|INSERT_BEFORE|INSERT_AFTER|CREATE_FILE> | FILE: <File.cs> | TYPE: <FUNCTION|VARIABLE|CLASS|ENUM|SECTION|FILE> | TARGET: <ExactExistingCSharpSymbol> | ANCHOR: <exact #region/using/statement marker or NONE> | DEPS: <comma-separated File.cs::SymbolName or NONE> | GOAL: <complete explicit edit>
             (or NONE)
             """;
 
@@ -1362,6 +1559,14 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
         basePrompt.append("=== CURRENT SHARED CONTRACT ===\n")
                   .append("EXACT_NAMES: ").append(state.contract.exactNames()).append("\n")
                   .append("CONTRACT_SUMMARY: ").append(state.contract.summary()).append("\n\n");
+        if (!compactManifestIndex.isBlank()
+                && compactManifestIndex.length() <= budgets.getMaxReferenceContextChars()) {
+            basePrompt.append("=== RELEVANT WORKSPACE SYMBOLS INDEX (EXISTING CODE FOR EXTRA_TASKS) ===\n")
+                      .append(compactManifestIndex).append("\n\n");
+        }
+        if (!onDemandExistingCode.isBlank()) {
+            basePrompt.append(onDemandExistingCode).append("\n\n");
+        }
 
         String chosenPrompt;
         if (hunkChunks.isEmpty()) {
@@ -1376,119 +1581,127 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
             chosenPrompt = basePrompt + "=== HUNK-BY-HUNK IMPACT ANALYSIS OF CURRENT LIVE DIFFS ===\n" + chunkNotes;
         }
 
-        String response = llamaClient.chatCompletion(sysPrompt, chosenPrompt);
-        return parseFeedbackAnalysis(response, state.nextStepNumber, activeLimitStepNum, userFeedback, state);
+        resetThinkFallbackFlag();
+        String response = callThinkTracked(sysPrompt, chosenPrompt);
+        return parseFeedbackAnalysis(
+                response, state.nextStepNumber, activeLimitStepNum, userFeedback, state, didTurnFallbackToNoThink());
     }
 
-    private DeterministicCascadeResult detectDeterministicCascades(
+    /**
+     * When user feedback explicitly names an existing workspace symbol from workingManifest
+     * that is NOT already covered by an applied step's diff, reads ONLY that symbol's live
+     * C# slice on demand (bounded by maxInspectChunkLines & maxReferenceContextChars) so
+     * additive EXTRA_TASKS can be planned accurately without sending the entire codebase.
+     */
+    private String buildOnDemandExistingCodeContext(StageState state, String userFeedback) {
+        if (userFeedback == null || userFeedback.isBlank()
+                || state.workingManifest == null || state.workingManifest.isBlank()) {
+            return "";
+        }
+
+        Set<String> appliedTargetsLower = new HashSet<>();
+        for (ExecuteStep.ExecutedStepRecord rec : state.executedByStep.values()) {
+            appliedTargetsLower.add(Utils.extractBareIdentifier(rec.targetName()).toLowerCase(Locale.ROOT));
+        }
+
+        int charBudget = Math.max(800, budgets.getMaxReferenceContextChars() / 2);
+        int maxLines = Math.max(15, Math.min(budgets.getMaxInspectChunkLines(), budgets.getMaxDepSnippetLines()));
+        StringBuilder sb = new StringBuilder();
+
+        for (Utils.ManifestEntry entry : Utils.parseManifestItems(state.workingManifest)) {
+            if (sb.length() >= charBudget) break;
+            if (entry.bareName().length() < 3) continue;
+            if (appliedTargetsLower.contains(entry.bareName().toLowerCase(Locale.ROOT))) continue;
+            if (!Utils.containsWholeIdentifier(userFeedback, entry.bareName(), true)) continue;
+
+            Path csFile = workspaceDir.resolve(entry.file()).toAbsolutePath().normalize();
+            if (!Files.exists(csFile)) continue;
+            try {
+                Optional<DiffAndPatchManager.LiveLineSpan> liveSpan =
+                        DiffAndPatchManager.resolveLiveSymbolSpan(csFile, entry.type(), entry.name(), userFeedback);
+                int s = liveSpan.map(DiffAndPatchManager.LiveLineSpan::startLine).orElse(entry.startLine());
+                int e = liveSpan.map(DiffAndPatchManager.LiveLineSpan::endLine).orElse(entry.endLine());
+                int boundedEnd = Math.min(e, s + maxLines - 1);
+                String numbered = readNumberedLinesSlice(csFile, s, boundedEnd);
+                String block = String.format("[%s :: %s (Live Lines %d-%d%s)]%n%s%n%n",
+                        entry.file(), entry.name(), s, boundedEnd,
+                        boundedEnd < e ? " of " + e : "", numbered);
+                if (sb.length() + block.length() <= charBudget) {
+                    sb.append(block);
+                }
+            } catch (IOException ignored) {
+            }
+        }
+
+        if (sb.isEmpty()) return "";
+        return "=== REFERENCED EXISTING CODE ON DISK (ON-DEMAND FOR EXTRA_TASKS) ===\n" + sb.toString().trim();
+    }
+
+    /**
+     * Checks ONLY actual removals (REVERT_AND_REAPPLY + CANCEL_STEPS) for physical same-file hunk
+     * collisions via 0-LLM dry-run preview. Never dry-runs removing IN_PLACE_REFINE steps, and never
+     * blindly forces transitive rollbacks on downstream steps that only reference shared symbols.
+     */
+    private PhysicalRollbackCheckResult detectDeterministicPhysicalRollbacks(
             StageState state,
-            FeedbackAnalysis analysis,
+            Set<Integer> revertAndReapplySteps,
+            Set<Integer> cancelSteps,
+            Set<Integer> inPlaceRefineSteps,
             int activeLimitStepNum) {
 
-        Set<Integer> cascaded = new LinkedHashSet<>();
-        List<String> reasons = new ArrayList<>();
+        Set<Integer> physicalCollisions = new LinkedHashSet<>();
+        List<String> physicalReasons = new ArrayList<>();
+        List<String> advisoryNotes = new ArrayList<>();
 
-        Set<Integer> targeted = new LinkedHashSet<>(analysis.mentionedSteps());
-        targeted.addAll(analysis.perStepGuidance().keySet());
-        targeted.retainAll(state.executedByStep.keySet());
-
-        // 1. Canceling a step cascades to any step that depends on it or breaks during selective rollback preview
-        if (!analysis.cancelSteps().isEmpty()) {
-            Set<Integer> validCancels = new LinkedHashSet<>();
-            for (int c : analysis.cancelSteps()) {
-                if (state.executedByStep.containsKey(c)) validCancels.add(c);
+        Set<Integer> actualRemovals = new LinkedHashSet<>();
+        for (int s : revertAndReapplySteps) {
+            if (state.executedByStep.containsKey(s) && s != activeLimitStepNum) {
+                actualRemovals.add(s);
             }
-            if (!validCancels.isEmpty()) {
-                Set<Integer> previewRemoved = previewSelectiveRollbackCascades(state, validCancels);
-                for (int r : previewRemoved) {
-                    if (!validCancels.contains(r)) {
-                        cascaded.add(r);
-                    }
-                }
-                Set<Integer> depProbe = new LinkedHashSet<>(validCancels);
-                int earliest = getEarliestOrderStep(state, depProbe);
-                if (earliest > 0) {
-                    expandTransitiveRelatedSubsequentSteps(state, earliest, depProbe);
-                }
-                for (int d : depProbe) {
-                    if (!validCancels.contains(d)) {
-                        cascaded.add(d);
-                    }
-                }
-                if (!cascaded.isEmpty()) {
-                    reasons.add("Canceling step(s) " + validCancels + " affects dependent/overlapping step(s) " + cascaded + ".");
-                }
+        }
+        for (int c : cancelSteps) {
+            if (state.executedByStep.containsKey(c)) {
+                actualRemovals.add(c);
             }
         }
 
-        // 2. For each targeted step, dry-run whether its live region overlaps or physically underpins any other applied step
-        for (int s : targeted) {
-            if (s == activeLimitStepNum) continue;
-            PlanStage.PlannedTask t = state.taskByStep.get(s);
-            if (t == null) continue;
-            Path csFile = workspaceDir.resolve(t.file()).toAbsolutePath().normalize();
-
-            DiffAndPatchManager.SelectiveRollbackResult preview =
-                    diffManager.previewRollbackFileRemovingSteps(csFile, Set.of(s));
-            Set<Integer> fileCascades = new LinkedHashSet<>();
-            for (int removed : preview.removedStepNumbers()) {
-                if (removed != s && state.executedByStep.containsKey(removed)) {
-                    fileCascades.add(removed);
+        if (!actualRemovals.isEmpty()) {
+            Set<Integer> previewRemoved = previewSelectiveRollbackCascades(state, actualRemovals);
+            for (int r : previewRemoved) {
+                if (!actualRemovals.contains(r) && state.executedByStep.containsKey(r)) {
+                    physicalCollisions.add(r);
                 }
             }
-            if (!fileCascades.isEmpty()) {
-                cascaded.addAll(fileCascades);
-                reasons.add(String.format(
-                        "Same-file edit dependency in %s: Step %d underpins or overlaps the lines/anchors of step(s) %s.",
-                        t.file(), s, fileCascades));
+            if (!physicalCollisions.isEmpty()) {
+                physicalReasons.add(String.format(
+                        "Reverting step(s) %s physically invalidates same-file line anchors/hunks of step(s) %s, which cannot be replayed without rolling back and re-applying them.",
+                        actualRemovals, physicalCollisions));
+            }
+
+            // Advisory-only check: flag unmentioned downstream steps that reference a reverted/canceled symbol
+            Set<Integer> accounted = new LinkedHashSet<>(actualRemovals);
+            accounted.addAll(physicalCollisions);
+            accounted.addAll(inPlaceRefineSteps);
+
+            Set<Integer> relatedProbe = new LinkedHashSet<>(actualRemovals);
+            int earliest = getEarliestOrderStep(state, relatedProbe);
+            if (earliest > 0) {
+                expandTransitiveRelatedSubsequentSteps(state, earliest, relatedProbe);
+            }
+            Set<Integer> unmentionedRelated = new LinkedHashSet<>();
+            for (int s : relatedProbe) {
+                if (!accounted.contains(s) && state.executedByStep.containsKey(s)) {
+                    unmentionedRelated.add(s);
+                }
+            }
+            if (!unmentionedRelated.isEmpty()) {
+                advisoryNotes.add("Downstream step(s) " + unmentionedRelated
+                        + " share file/symbols with reverted step(s) " + actualRemovals
+                        + " and are being kept untouched on disk (re-verified via end-of-plan global check).");
             }
         }
 
-        // 3. Check if any EXTRA_TASK spliced chronologically BEFORE already-executed steps impacts downstream steps
-        for (PlacedExtraTask placed : analysis.extraTasks()) {
-            int insertIdx = computeInsertionIndex(state.activeTasks, placed);
-            if (insertIdx >= state.activeTasks.size()) continue;
-
-            Set<Integer> affectedDownstream = new LinkedHashSet<>();
-            for (int i = insertIdx; i < state.activeTasks.size(); i++) {
-                PlanStage.PlannedTask downstream = state.activeTasks.get(i);
-                int dsNum = downstream.stepNumber();
-                if (!state.executedByStep.containsKey(dsNum)) continue;
-                if (targeted.contains(dsNum) || analysis.cancelSteps().contains(dsNum)) continue;
-                ExecuteStep.ExecutedStepRecord dsRec = state.executedByStep.get(dsNum);
-                if (isStepRelatedToEarlierStep(downstream, dsRec, placed.task(), null)) {
-                    affectedDownstream.add(dsNum);
-                }
-            }
-            if (!affectedDownstream.isEmpty()) {
-                cascaded.addAll(affectedDownstream);
-                reasons.add(String.format(
-                        "New task (%s :: %s) inserted before Step %d affects already-executed downstream step(s) %s.",
-                        placed.task().file(), placed.task().targetName(),
-                        state.activeTasks.get(insertIdx).stepNumber(), affectedDownstream));
-            }
-        }
-
-        // 4. If LLM flagged a cascade, expand transitive downstream dependencies for those steps
-        if (analysis.llmDetectedCascade() || !analysis.llmCascadeSteps().isEmpty()) {
-            Set<Integer> seed = new LinkedHashSet<>(targeted);
-            seed.addAll(analysis.llmCascadeSteps());
-            seed.retainAll(state.executedByStep.keySet());
-            if (!seed.isEmpty()) {
-                Set<Integer> expanded = new LinkedHashSet<>(seed);
-                int earliest = getEarliestOrderStep(state, expanded);
-                if (earliest > 0) {
-                    expandTransitiveRelatedSubsequentSteps(state, earliest, expanded);
-                }
-                for (int e : expanded) {
-                    if (!targeted.contains(e)) {
-                        cascaded.add(e);
-                    }
-                }
-            }
-        }
-
-        return new DeterministicCascadeResult(cascaded, reasons);
+        return new PhysicalRollbackCheckResult(physicalCollisions, physicalReasons, advisoryNotes);
     }
 
     private FeedbackAnalysis parseFeedbackAnalysis(
@@ -1496,15 +1709,15 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
             int nextStepNumber,
             int activeLimitStepNum,
             String rawFeedback,
-            StageState state) {
+            StageState state,
+            boolean fellBackToNoThink) {
 
         String normalized = stripMarkdownLabels(response);
         Set<Integer> mentioned = Utils.parseIntSet(extractField(normalized, "MENTIONED_STEPS:"));
+        Set<Integer> inPlaceRefine = Utils.parseIntSet(extractField(normalized, "IN_PLACE_REFINE_STEPS:"));
+        Set<Integer> revertAndReapply = Utils.parseIntSet(extractField(normalized, "REVERT_AND_REAPPLY_STEPS:"));
         Set<Integer> cancels = Utils.parseIntSet(extractField(normalized, "CANCEL_STEPS:"));
-        String cascadeFlag = extractField(normalized, "CAUSES_CASCADE:").toUpperCase(Locale.ROOT);
-        boolean llmCascade = cascadeFlag.startsWith("YES") || cascadeFlag.contains("TRUE");
-        Set<Integer> cascadeSteps = Utils.parseIntSet(extractField(normalized, "CASCADE_STEPS:"));
-        String cascadeReason = Utils.extractSectionBounded(normalized, "CASCADE_REASON:",
+        String revertReason = Utils.extractSectionBounded(normalized, "REVERT_REASON:",
                 List.of("UPDATED_EXACT_NAMES:", "UPDATED_CONTRACT_SUMMARY:", "OVERALL_SUMMARY:", "PER_STEP_GUIDANCE:", "EXTRA_TASKS:"), true);
         String updatedNames = extractField(normalized, "UPDATED_EXACT_NAMES:");
         String updatedSummary = Utils.extractSectionBounded(normalized, "UPDATED_CONTRACT_SUMMARY:",
@@ -1518,10 +1731,12 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
         Map<Integer, String> perStepGuidance = parseStepFeedbackBlock(perStepBlock);
         List<PlacedExtraTask> extraTasks = parsePlacedExtraTasks(extraBlock, nextStepNumber);
 
-        // Fallback if the LLM omitted step numbers despite user feedback referencing a file/symbol or active limit step
-        if (mentioned.isEmpty() && cancels.isEmpty() && perStepGuidance.isEmpty() && extraTasks.isEmpty()) {
+        // Fallback if the LLM omitted step numbers despite feedback naming a file/symbol or active limit step
+        if (mentioned.isEmpty() && inPlaceRefine.isEmpty() && revertAndReapply.isEmpty()
+                && cancels.isEmpty() && perStepGuidance.isEmpty() && extraTasks.isEmpty()) {
             if (activeLimitStepNum > 0) {
                 mentioned.add(activeLimitStepNum);
+                inPlaceRefine.add(activeLimitStepNum);
                 perStepGuidance.put(activeLimitStepNum, rawFeedback);
             } else {
                 String fbLower = rawFeedback.toLowerCase(Locale.ROOT);
@@ -1529,19 +1744,16 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
                     if (fbLower.contains(rec.file().toLowerCase(Locale.ROOT))
                             || fbLower.contains(rec.targetName().toLowerCase(Locale.ROOT))) {
                         mentioned.add(rec.stepNumber());
+                        inPlaceRefine.add(rec.stepNumber());
                         perStepGuidance.put(rec.stepNumber(), rawFeedback);
                     }
                 }
             }
         }
 
-        if (!cascadeSteps.isEmpty()) {
-            llmCascade = true;
-        }
-
         return new FeedbackAnalysis(
-                mentioned, cancels, llmCascade, cascadeSteps, cascadeReason,
-                perStepGuidance, updatedNames, updatedSummary, extraTasks, overallSummary);
+                mentioned, inPlaceRefine, revertAndReapply, cancels, revertReason,
+                perStepGuidance, updatedNames, updatedSummary, extraTasks, overallSummary, fellBackToNoThink);
     }
 
     private List<PlacedExtraTask> parsePlacedExtraTasks(String rawBlock, int startStepNumber) {
@@ -1581,6 +1793,8 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
             state.executedByStep.remove(c);
             state.priorMistakesByStep.remove(c);
             state.pendingSteps.remove(c);
+            state.pendingRefinements.remove(c);
+            state.noThinkVerifiedSteps.remove(c);
         }
         state.contract = new PlanStage.SharedContract(state.contract.exactNames(), state.contract.summary(), state.activeTasks);
     }
@@ -1656,7 +1870,7 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
     }
 
     // =========================================================================
-    // RELATED-CHANGE DETECTION & SELECTIVE ROLLBACK / DRY-RUN PREVIEW (0 LLM)
+    // RELATED-CHANGE DETECTION & SELECTIVE PHYSICAL ROLLBACK (0 LLM CALLS)
     // =========================================================================
 
     private Set<Integer> computeDependentStepsForBacktrack(
@@ -1666,13 +1880,13 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
         Set<Integer> probe = new LinkedHashSet<>(targetEarlier);
         if (probe.isEmpty()) return Collections.emptySet();
 
-        // 1. Transitive symbol/dependency expansion in chronological plan order
+        // 1. Transitive symbol/dependency preview for backtrack warning
         int earliest = getEarliestOrderStep(state, probe);
         if (earliest > 0) {
             expandTransitiveRelatedSubsequentSteps(state, earliest, probe);
         }
 
-        // 2. Dry-run same-file rollback cascade preview (0 LLM calls, no disk writes)
+        // 2. Dry-run same-file physical rollback cascade preview (0 LLM calls, no disk writes)
         probe.addAll(previewSelectiveRollbackCascades(state, probe));
 
         Set<Integer> dependents = new LinkedHashSet<>();
@@ -1795,7 +2009,12 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
         return false;
     }
 
-    private Set<Integer> performSelectiveRelatedRollback(
+    /**
+     * Rolls back ONLY {@code initialStepsToRevert} plus any steps that physically fail to replay
+     * on disk during {@link DiffAndPatchManager#rollbackFileRemovingSteps(Path, Set)}.
+     * Never blindly rolls back unrelated or additive downstream steps.
+     */
+    private Set<Integer> performSelectivePhysicalRollback(
             StageState state,
             Set<Integer> initialStepsToRevert) throws IOException {
 
@@ -1816,7 +2035,7 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
                 byFile.computeIfAbsent(csFile, k -> new LinkedHashSet<>()).add(stepNum);
             }
 
-            Set<Integer> newlyCascaded = new LinkedHashSet<>();
+            Set<Integer> newlyPhysicallyRemoved = new LinkedHashSet<>();
             for (var entry : byFile.entrySet()) {
                 Path csFile = entry.getKey();
                 Set<Integer> requestedForFile = entry.getValue();
@@ -1841,7 +2060,7 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
 
                 for (int removedStep : res.removedStepNumbers()) {
                     if (allRolledBack.add(removedStep)) {
-                        newlyCascaded.add(removedStep);
+                        newlyPhysicallyRemoved.add(removedStep);
                     }
                 }
             }
@@ -1850,19 +2069,14 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
 
             for (int removed : allRolledBack) {
                 state.executedByStep.remove(removed);
+                state.noThinkVerifiedSteps.remove(removed);
             }
 
+            // Only follow up if a physically removed step also has edits in another file
             Set<Integer> nextWave = new LinkedHashSet<>();
-            if (!newlyCascaded.isEmpty()) {
-                Set<Integer> probe = new LinkedHashSet<>(allRolledBack);
-                int earliest = getEarliestOrderStep(state, probe);
-                if (earliest > 0) {
-                    expandTransitiveRelatedSubsequentSteps(state, earliest, probe);
-                }
-                for (int s : probe) {
-                    if (!allRolledBack.contains(s)) {
-                        nextWave.add(s);
-                    }
+            for (int r : newlyPhysicallyRemoved) {
+                if (!pendingToRevert.contains(r)) {
+                    nextWave.add(r);
                 }
             }
             pendingToRevert = nextWave;
@@ -1893,7 +2107,7 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
             List<String> hunkChunks) {
         String chunkSysPrompt = """
             Inspect this hunk-aligned chunk of current live diffs against USER FEEDBACK.
-            Identify concisely which files, symbols, or step numbers in this chunk are affected by USER FEEDBACK (or could cascade to other steps), or output `NO_IMPACT`.
+            Identify concisely which files, symbols, or step numbers in this chunk need additive/in-place edits vs. removal/reversion, or output `NO_IMPACT`.
             Keep output compact bullet points. No thinking steps.
             """;
 
@@ -2046,7 +2260,7 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
     }
 
     // =========================================================================
-    // FAST NO-THINK PLAN INTEGRATION, 0-LLM VALIDATION, PLAN DIFF & USER GATE
+    // PLAN INTEGRATION, 0-LLM VALIDATION, PLAN DIFF & USER APPROVAL GATE
     // =========================================================================
 
     private PlanValidationResult proposeAndValidatePlanRevision(
@@ -2076,7 +2290,8 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
                 proposal = new ProposedPlanRevision(
                         nextNames, nextSummary, Collections.emptyMap(),
                         cancelSteps == null ? Collections.emptySet() : new LinkedHashSet<>(cancelSteps),
-                        extraTasks == null ? Collections.emptyList() : List.copyOf(extraTasks));
+                        extraTasks == null ? Collections.emptyList() : List.copyOf(extraTasks),
+                        false);
             } else {
                 System.out.printf("  [Plan Integration] Updating step(s) %s with user guidance (think)...%n",
                         stepsToRewrite);
@@ -2085,14 +2300,12 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
                         activeGuidance, suggestedExactNames, suggestedContractSummary, true, "");
             }
 
-            // Deterministic 0-LLM validation on revised & added tasks (anchor/symbol resolution + chronological order)
             Set<Integer> focusSteps = new LinkedHashSet<>();
             if (stepsToRewrite != null) focusSteps.addAll(stepsToRewrite);
             List<PlanStage.PlannedTask> previewOrdered = buildPreviewOrderedTasks(state, proposal, focusSteps);
             List<String> validationErrors = PlanStage.validateRevisedTasksDeterministic(
                     workspaceDir, diffManager, proposal.exactNames(), previewOrdered, focusSteps);
 
-            // Retry once in think mode with explicit fix hints if 0-LLM validation flagged an error
             if (!validationErrors.isEmpty() && hasRewrittenSteps) {
                 String errSummary = String.join("\n", validationErrors);
                 System.out.println("  [Plan Integration] Revision failed 0-LLM validation — retrying once with fix hints (think):\n" + errSummary);
@@ -2109,12 +2322,15 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
                 }
             }
 
-            // Deterministic 0-LLM comparison (display-only, never saved)
             String deterministicDiff = formatDeterministicPlanDiff(state, proposal);
             if (!validationErrors.isEmpty()) {
                 deterministicDiff = deterministicDiff
                         + "\n\n[Plan Validation Warnings (0-LLM Check)]\n"
                         + String.join("\n", validationErrors);
+            }
+            if (proposal.fellBackToNoThink()) {
+                deterministicDiff = deterministicDiff
+                        + "\n\n[Notice] Plan Integration hit maxReasoningChunks and fell back to no-think mode. Review carefully or press 'r' to retry.";
             }
 
             InteractionController.PlanRevisionDecision decision =
@@ -2260,9 +2476,11 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
                   .append(existingManifestIndex).append("\n");
         }
 
+        resetThinkFallbackFlag();
         String response = useThinkMode
-                ? llamaClient.chatCompletion(sysPrompt, prompt.toString())
+                ? callThinkTracked(sysPrompt, prompt.toString())
                 : llamaClient.chatCompletionNoThink(sysPrompt, prompt.toString());
+        boolean fellBack = useThinkMode && didTurnFallbackToNoThink();
         String normalized = stripMarkdownLabels(response);
 
         String rawNames = extractField(normalized, "EXACT_NAMES:");
@@ -2292,7 +2510,8 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
                 nextSummary,
                 finalUpdates,
                 cancelSteps == null ? Collections.emptySet() : new LinkedHashSet<>(cancelSteps),
-                extraTasks == null ? Collections.emptyList() : List.copyOf(extraTasks));
+                extraTasks == null ? Collections.emptyList() : List.copyOf(extraTasks),
+                fellBack);
     }
 
     private Map<Integer, PlanStage.PlannedTask> parseUpdatedStepTasks(String block, Set<Integer> allowedSteps) {
@@ -2337,10 +2556,6 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
         state.contract = new PlanStage.SharedContract(approved.exactNames(), approved.contractSummary(), state.activeTasks);
     }
 
-    /**
-     * Pure deterministic (0-LLM) display-only comparison between the current Stage 4 plan
-     * and the proposed revised plan. Never persisted to disk or sent to any LLM.
-     */
     private String formatDeterministicPlanDiff(StageState state, ProposedPlanRevision proposal) {
         StringBuilder sb = new StringBuilder();
         boolean anyDiff = Utils.appendExactNamesAndSummaryDiff(
@@ -2354,7 +2569,6 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
             sb.append("\n");
         }
 
-        // Per-step deterministic field diff
         int unchangedCount = 0;
         for (PlanStage.PlannedTask oldTask : state.activeTasks) {
             int stepNum = oldTask.stepNumber();
@@ -2386,7 +2600,6 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
             Utils.appendFieldDiff(sb, "GOAL", oldTask.goal(), newTask.goal());
         }
 
-        // Newly added tasks with explicit chronological placement label
         int previewNextStep = state.nextStepNumber;
         for (PlacedExtraTask placed : proposal.extraTasks()) {
             PlanStage.PlannedTask extra = placed.task();
@@ -2416,7 +2629,11 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
     // INTERRUPT-ONLY CHECKPOINT SNAPSHOT & EXACT-SPOT RESTORE
     // =========================================================================
 
-    private void publishCheckpoint(StageState state, String spotSummary, MidStepSnapshot midStep) {
+    private void publishCheckpoint(
+            StageState state,
+            String spotSummary,
+            MidStepSnapshot midStep,
+            MidRefinementSnapshot midRefinement) {
         if (checkpointManager == null || state == null) return;
         Map<String, String> st = new LinkedHashMap<>();
         st.put("workingManifest", state.workingManifest == null ? "" : state.workingManifest);
@@ -2438,6 +2655,7 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
         st.put("previousBlamedPatchKeyByStep", StageCheckpointManager.encodeIntStringMap(state.previousBlamedPatchKeyByStep));
         st.put("explicitlyBlamedSteps", StageCheckpointManager.encodeIntCollection(state.explicitlyBlamedSteps));
         st.put("userLockedSteps", StageCheckpointManager.encodeIntCollection(state.userLockedSteps));
+        st.put("noThinkVerifiedSteps", StageCheckpointManager.encodeIntCollection(state.noThinkVerifiedSteps));
         st.put("pendingSteps", StageCheckpointManager.encodeIntCollection(state.pendingSteps));
         st.put("pendingRefinements", StageCheckpointManager.encodeIntStringMap(state.pendingRefinements));
         st.put("nextStepNumber", String.valueOf(state.nextStepNumber));
@@ -2454,6 +2672,9 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
         st.put("diffTrackingState", diffManager.exportTrackingState());
         if (midStep != null) {
             encodeMidStep(st, midStep);
+        }
+        if (midRefinement != null) {
+            encodeMidRefinement(st, midRefinement);
         }
 
         checkpointManager.updateLiveSnapshot(getStageNumber(), getStageName(), spotSummary, st);
@@ -2489,6 +2710,7 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
         state.previousBlamedPatchKeyByStep.putAll(StageCheckpointManager.decodeIntStringMap(st.get("previousBlamedPatchKeyByStep")));
         state.explicitlyBlamedSteps.addAll(StageCheckpointManager.decodeIntSet(st.get("explicitlyBlamedSteps")));
         state.userLockedSteps.addAll(StageCheckpointManager.decodeIntSet(st.get("userLockedSteps")));
+        state.noThinkVerifiedSteps.addAll(StageCheckpointManager.decodeIntSet(st.get("noThinkVerifiedSteps")));
 
         state.pendingSteps.clear();
         state.pendingSteps.addAll(StageCheckpointManager.decodeIntSet(st.get("pendingSteps")));
@@ -2507,6 +2729,8 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
 
         diffManager.restoreTrackingState(st.get("diffTrackingState"));
         state.resumedMidStep = decodeMidStep(st);
+        state.activeMidStep = state.resumedMidStep;
+        state.resumedMidRefinement = decodeMidRefinement(st);
         return state;
     }
 
@@ -2548,27 +2772,63 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
         return out;
     }
 
+    private String encodeSingleExecutedRecord(ExecuteStep.ExecutedStepRecord r) {
+        if (r == null) return "";
+        return r.stepNumber() + "|"
+                + StageCheckpointManager.encodeString(r.file()) + "|"
+                + StageCheckpointManager.encodeString(r.targetName()) + "|"
+                + StageCheckpointManager.encodeString(r.actionLabel()) + "|"
+                + (r.appliedAction() == null ? "NULL" : r.appliedAction().name()) + "|"
+                + r.startLine() + "|"
+                + r.endLine() + "|"
+                + r.appliedAnchorLine() + "|"
+                + r.appliedDelta() + "|"
+                + StageCheckpointManager.encodeString(r.summaryBullet()) + "|"
+                + StageCheckpointManager.encodeString(r.implementedSignatures()) + "|"
+                + StageCheckpointManager.encodeString(r.stepDiff()) + "|"
+                + StageCheckpointManager.encodeString(r.generatedCode()) + "|"
+                + r.stalledOnRepeatedPatch() + "|"
+                + r.backtrackRequested() + "|"
+                + StageCheckpointManager.encodeIntCollection(r.backtrackTargetSteps()) + "|"
+                + StageCheckpointManager.encodeString(r.backtrackReason());
+    }
+
+    private ExecuteStep.ExecutedStepRecord decodeSingleExecutedRecord(String line) {
+        if (line == null || line.isBlank()) return null;
+        String[] p = line.split("\\|", -1);
+        if (p.length != 17) return null;
+        int stepNum = Integer.parseInt(p[0]);
+        String file = StageCheckpointManager.decodeString(p[1]);
+        String targetName = StageCheckpointManager.decodeString(p[2]);
+        String actionLabel = StageCheckpointManager.decodeString(p[3]);
+        DiffAndPatchManager.ActionType appliedAction = "NULL".equals(p[4])
+                ? null : DiffAndPatchManager.ActionType.valueOf(p[4]);
+        int startLine = Integer.parseInt(p[5]);
+        int endLine = Integer.parseInt(p[6]);
+        int appliedAnchorLine = Integer.parseInt(p[7]);
+        int appliedDelta = Integer.parseInt(p[8]);
+        String summaryBullet = StageCheckpointManager.decodeString(p[9]);
+        String implementedSigs = StageCheckpointManager.decodeString(p[10]);
+        String stepDiff = StageCheckpointManager.decodeString(p[11]);
+        String generatedCode = StageCheckpointManager.decodeString(p[12]);
+        boolean stalled = Boolean.parseBoolean(p[13]);
+        boolean btReq = Boolean.parseBoolean(p[14]);
+        Set<Integer> btTargets = StageCheckpointManager.decodeIntSet(p[15]);
+        String btReason = StageCheckpointManager.decodeString(p[16]);
+        return new ExecuteStep.ExecutedStepRecord(
+                stepNum, file, targetName, actionLabel, appliedAction,
+                startLine, endLine, appliedAnchorLine, appliedDelta,
+                summaryBullet == null ? "" : summaryBullet,
+                implementedSigs == null ? "NONE" : implementedSigs,
+                stepDiff == null ? "" : stepDiff,
+                generatedCode == null ? "" : generatedCode,
+                stalled, btReq, btTargets, btReason == null ? "" : btReason);
+    }
+
     private String encodeExecutedRecords(Map<Integer, ExecuteStep.ExecutedStepRecord> records) {
         StringBuilder sb = new StringBuilder();
         for (ExecuteStep.ExecutedStepRecord r : records.values()) {
-            sb.append(r.stepNumber()).append('|')
-              .append(StageCheckpointManager.encodeString(r.file())).append('|')
-              .append(StageCheckpointManager.encodeString(r.targetName())).append('|')
-              .append(StageCheckpointManager.encodeString(r.actionLabel())).append('|')
-              .append(r.appliedAction() == null ? "NULL" : r.appliedAction().name()).append('|')
-              .append(r.startLine()).append('|')
-              .append(r.endLine()).append('|')
-              .append(r.appliedAnchorLine()).append('|')
-              .append(r.appliedDelta()).append('|')
-              .append(StageCheckpointManager.encodeString(r.summaryBullet())).append('|')
-              .append(StageCheckpointManager.encodeString(r.implementedSignatures())).append('|')
-              .append(StageCheckpointManager.encodeString(r.stepDiff())).append('|')
-              .append(StageCheckpointManager.encodeString(r.generatedCode())).append('|')
-              .append(r.stalledOnRepeatedPatch()).append('|')
-              .append(r.backtrackRequested()).append('|')
-              .append(StageCheckpointManager.encodeIntCollection(r.backtrackTargetSteps())).append('|')
-              .append(StageCheckpointManager.encodeString(r.backtrackReason()))
-              .append('\n');
+            sb.append(encodeSingleExecutedRecord(r)).append('\n');
         }
         return sb.toString();
     }
@@ -2577,35 +2837,10 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
         Map<Integer, ExecuteStep.ExecutedStepRecord> out = new TreeMap<>();
         if (raw == null || raw.isBlank()) return out;
         for (String line : raw.split("\\r?\\n")) {
-            if (line.isBlank()) continue;
-            String[] p = line.split("\\|", -1);
-            if (p.length != 17) continue;
-            int stepNum = Integer.parseInt(p[0]);
-            String file = StageCheckpointManager.decodeString(p[1]);
-            String targetName = StageCheckpointManager.decodeString(p[2]);
-            String actionLabel = StageCheckpointManager.decodeString(p[3]);
-            DiffAndPatchManager.ActionType appliedAction = "NULL".equals(p[4])
-                    ? null : DiffAndPatchManager.ActionType.valueOf(p[4]);
-            int startLine = Integer.parseInt(p[5]);
-            int endLine = Integer.parseInt(p[6]);
-            int appliedAnchorLine = Integer.parseInt(p[7]);
-            int appliedDelta = Integer.parseInt(p[8]);
-            String summaryBullet = StageCheckpointManager.decodeString(p[9]);
-            String implementedSigs = StageCheckpointManager.decodeString(p[10]);
-            String stepDiff = StageCheckpointManager.decodeString(p[11]);
-            String generatedCode = StageCheckpointManager.decodeString(p[12]);
-            boolean stalled = Boolean.parseBoolean(p[13]);
-            boolean btReq = Boolean.parseBoolean(p[14]);
-            Set<Integer> btTargets = StageCheckpointManager.decodeIntSet(p[15]);
-            String btReason = StageCheckpointManager.decodeString(p[16]);
-            out.put(stepNum, new ExecuteStep.ExecutedStepRecord(
-                    stepNum, file, targetName, actionLabel, appliedAction,
-                    startLine, endLine, appliedAnchorLine, appliedDelta,
-                    summaryBullet == null ? "" : summaryBullet,
-                    implementedSigs == null ? "NONE" : implementedSigs,
-                    stepDiff == null ? "" : stepDiff,
-                    generatedCode == null ? "" : generatedCode,
-                    stalled, btReq, btTargets, btReason == null ? "" : btReason));
+            ExecuteStep.ExecutedStepRecord rec = decodeSingleExecutedRecord(line);
+            if (rec != null) {
+                out.put(rec.stepNumber(), rec);
+            }
         }
         return out;
     }
@@ -2645,5 +2880,36 @@ public class ExecuteAndVerifyStage extends AbstractWorkflowStage<ExecuteAndVerif
                 st.getOrDefault("mid_prevBlamedPatchKey", ""),
                 StageCheckpointManager.parseBoolOrDefault(st.get("mid_isBlamed"), false),
                 StageCheckpointManager.parseBoolOrDefault(st.get("mid_isFixPass"), false));
+    }
+
+    private void encodeMidRefinement(Map<String, String> out, MidRefinementSnapshot mr) {
+        out.put("midRef_present", "true");
+        out.put("midRef_stepNumber", String.valueOf(mr.stepNumber()));
+        out.put("midRef_awaitingVerify", String.valueOf(mr.awaitingVerify()));
+        out.put("midRef_verifyAttempt", String.valueOf(mr.verifyAttempt()));
+        out.put("midRef_maxVerifyAttempts", String.valueOf(mr.maxVerifyAttempts()));
+        out.put("midRef_retryPass", String.valueOf(mr.retryPass()));
+        out.put("midRef_stepSpecificGuidance", mr.stepSpecificGuidance() == null ? "" : mr.stepSpecificGuidance());
+        out.put("midRef_latestVerifierFeedback", mr.latestVerifierFeedback() == null ? "" : mr.latestVerifierFeedback());
+        out.put("midRef_prevFaultyDiff", mr.prevFaultyDiff() == null ? "" : mr.prevFaultyDiff());
+        out.put("midRef_prevBlamedKey", mr.prevBlamedKey() == null ? "" : mr.prevBlamedKey());
+        out.put("midRef_lastRefinedRec", encodeSingleExecutedRecord(mr.lastRefinedRec()));
+    }
+
+    private MidRefinementSnapshot decodeMidRefinement(Map<String, String> st) {
+        if (!StageCheckpointManager.parseBoolOrDefault(st.get("midRef_present"), false)) {
+            return null;
+        }
+        return new MidRefinementSnapshot(
+                StageCheckpointManager.parseIntOrDefault(st.get("midRef_stepNumber"), 0),
+                StageCheckpointManager.parseBoolOrDefault(st.get("midRef_awaitingVerify"), false),
+                StageCheckpointManager.parseIntOrDefault(st.get("midRef_verifyAttempt"), 0),
+                StageCheckpointManager.parseIntOrDefault(st.get("midRef_maxVerifyAttempts"), limits.getMaxVerifyIterations()),
+                StageCheckpointManager.parseBoolOrDefault(st.get("midRef_retryPass"), false),
+                st.getOrDefault("midRef_stepSpecificGuidance", ""),
+                st.getOrDefault("midRef_latestVerifierFeedback", ""),
+                st.getOrDefault("midRef_prevFaultyDiff", ""),
+                st.getOrDefault("midRef_prevBlamedKey", ""),
+                decodeSingleExecutedRecord(st.get("midRef_lastRefinedRec")));
     }
 }

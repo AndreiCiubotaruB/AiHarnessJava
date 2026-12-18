@@ -137,21 +137,29 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
         String liveCodeView;
         int resolvedStart = 1;
         int resolvedEnd = Math.max(1, totalFileLines);
+        int viewedStart = 1;
+        int viewedEnd = Math.max(1, totalFileLines);
+        boolean hasNumberedView = false;
 
         if (directRefinementMode && directRefinementSpan != null && fileExists && totalFileLines > 0) {
             resolvedStart = Math.max(1, Math.min(directRefinementSpan.startLine(), totalFileLines));
             resolvedEnd = Math.max(resolvedStart, Math.min(directRefinementSpan.endLine(), totalFileLines));
             int pad = Math.max(6, budgets.getMaxReadOnlyPaddingLines());
             int spanLen = resolvedEnd - resolvedStart + 1;
+            hasNumberedView = true;
             if (spanLen <= budgets.getMaxInspectChunkLines()) {
                 int viewStart = Math.max(1, resolvedStart - pad);
                 int viewEnd = Math.min(totalFileLines, resolvedEnd + pad);
+                viewedStart = viewStart;
+                viewedEnd = viewEnd;
                 liveCodeView = "=== LIVE ON-DISK CODE FOR STEP " + task.stepNumber()
                         + " (" + task.file() + " LINES " + viewStart + "-" + viewEnd + ") ===\n"
                         + "(Step " + task.stepNumber() + "'s currently applied lines are " + resolvedStart + "-" + resolvedEnd
                         + ". Apply ONLY the requested refinement within/around these lines without touching other steps.)\n"
                         + readNumberedLinesSlice(csFile, viewStart, viewEnd);
             } else {
+                viewedStart = Math.max(1, resolvedStart - pad);
+                viewedEnd = Math.min(totalFileLines, resolvedEnd + pad);
                 liveCodeView = buildLosslessOversizedLiveView(
                         csFile, allFileLines, task, resolvedStart, resolvedEnd,
                         workingManifest, stepUserGuidance, failureFeedback);
@@ -226,10 +234,13 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
             int pad = (resolvedViaAnchor || !symbolExistsOnDisk)
                     ? Math.max(8, budgets.getMaxReadOnlyPaddingLines())
                     : budgets.getMaxReadOnlyPaddingLines();
+            hasNumberedView = totalFileLines > 0;
 
             if (spanLen <= budgets.getMaxInspectChunkLines()) {
                 int viewStart = Math.max(1, resolvedStart - pad);
                 int viewEnd = Math.min(totalFileLines, resolvedEnd + pad);
+                viewedStart = viewStart;
+                viewedEnd = viewEnd;
                 String numbered = readNumberedLinesSlice(csFile, viewStart, viewEnd);
                 String anchorNote;
                 if (resolvedViaAnchor) {
@@ -252,6 +263,9 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
                         + anchorNote + "\n"
                         + numbered;
             } else {
+                int oversizePad = Math.max(4, budgets.getMaxReadOnlyPaddingLines());
+                viewedStart = Math.max(1, resolvedStart - oversizePad);
+                viewedEnd = Math.min(totalFileLines, resolvedEnd + oversizePad);
                 liveCodeView = buildLosslessOversizedLiveView(
                         csFile, allFileLines, task, resolvedStart, resolvedEnd,
                         workingManifest, stepUserGuidance, failureFeedback);
@@ -363,9 +377,15 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
             }
             userPrompt.append(liveCodeView);
 
+            resetThinkFallbackFlag();
             String response = useThinkThisAttempt
-                    ? llamaClient.chatCompletionCode(sysPrompt, userPrompt.toString())
+                    ? callThinkCodeTracked(sysPrompt, userPrompt.toString())
                     : llamaClient.chatCompletionNoThink(sysPrompt, userPrompt.toString());
+
+            if (useThinkThisAttempt && didTurnFallbackToNoThink()) {
+                System.out.printf("  [Notice] Step %d code generation (attempt %d/%d) hit maxReasoningChunks and fell back to no-think mode (VerifyStep will still inspect the resulting diff).%n",
+                        task.stepNumber(), attempt, maxRetries);
+            }
 
             String normalizedMeta = stripMarkdownLabels(response);
             String rawActionField = extractField(normalizedMeta, "ACTION:").toUpperCase(Locale.ROOT);
@@ -428,7 +448,8 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
             String stepSummary = extractField(normalizedMeta, "STEP_SUMMARY:");
             String sigs = extractField(normalizedMeta, "IMPLEMENTED_SIGNATURES:");
             ExtractedCodeResult extracted = extractGeneratedCodeBlockDetailed(response);
-            String code = stripLeakedLineNumberPrefixes(extracted.code(), totalFileLines);
+            String code = stripLeakedLineNumberPrefixes(
+                    extracted.code(), viewedStart, viewedEnd, totalFileLines, hasNumberedView);
 
             boolean failedGate = false;
             String errorCategory = "";
@@ -924,32 +945,253 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
         return sb.toString().trim();
     }
 
-    private String stripLeakedLineNumberPrefixes(String code, int totalFileLines) {
-        if (code == null || code.isEmpty()) return "";
-        String[] lines = code.split("\\r?\\n", -1);
-        int maxPlausibleLine = Math.max(500, totalFileLines + 150);
-        String prevNonBlankTrimmed = "";
+    /**
+     * Context-aware leaked line-number prefix stripper:
+     * - Never modifies lines inside C# multi-line verbatim (@"...", $@"...", @$"...") or raw ("""...""") strings.
+     * - Bounds candidate line numbers strictly to the live viewed window [viewStart..viewEnd].
+     * - For multi-line blocks, only strips when the block actually exhibits monotonic leaked numbering
+     *   (never stripping an isolated false-positive line out of nowhere).
+     * - For single-line blocks, requires the exact ": " separator (or empty line after ":") within the viewed window
+     *   and guards against ternary/label continuations.
+     */
+    private String stripLeakedLineNumberPrefixes(
+            String code,
+            int viewStart,
+            int viewEnd,
+            int totalFileLines,
+            boolean hasNumberedView) {
+        if (code == null || code.isEmpty() || !hasNumberedView || totalFileLines <= 0) {
+            return code == null ? "" : code;
+        }
 
-        StringBuilder sb = new StringBuilder(code.length());
-        for (int i = 0; i < lines.length; i++) {
+        int minBound = Math.max(1, Math.min(viewStart, totalFileLines));
+        int maxBound = Math.min(totalFileLines, Math.max(minBound, viewEnd));
+
+        String[] lines = code.split("\\r?\\n", -1);
+        int n = lines.length;
+
+        boolean[] startsInsideMultilineString = computeMultilineStringStartMask(lines);
+        boolean[] matchesCandidate = new boolean[n];
+        int[] parsedNum = new int[n];
+        String[] sepGroup = new String[n];
+        String[] remainderGroup = new String[n];
+
+        int nonBlankOutsideString = 0;
+        int candidateCount = 0;
+
+        for (int i = 0; i < n; i++) {
+            if (startsInsideMultilineString[i]) {
+                continue;
+            }
             String line = lines[i];
+            if (!line.isBlank()) {
+                nonBlankOutsideString++;
+            }
             Matcher m = LEAKED_LINE_NUM_PATTERN.matcher(line);
-            if (m.matches() && !prevNonBlankTrimmed.endsWith("?")) {
+            if (m.matches()) {
                 try {
                     int num = Integer.parseInt(m.group(1));
-                    if (num >= 1 && num <= maxPlausibleLine) {
-                        line = m.group(3);
+                    if (num >= minBound && num <= maxBound) {
+                        matchesCandidate[i] = true;
+                        parsedNum[i] = num;
+                        sepGroup[i] = m.group(2);
+                        remainderGroup[i] = m.group(3);
+                        candidateCount++;
                     }
                 } catch (NumberFormatException ignored) {
                 }
             }
-            sb.append(line);
-            if (i < lines.length - 1) sb.append('\n');
-            if (!line.isBlank()) {
-                prevNonBlankTrimmed = line.trim();
+        }
+
+        if (candidateCount == 0) {
+            return code;
+        }
+
+        boolean[] shouldStrip = new boolean[n];
+
+        if (nonBlankOutsideString <= 1) {
+            // Single-line block: require exact ": " separator (or empty line after ":") and non-ternary context
+            for (int i = 0; i < n; i++) {
+                if (!matchesCandidate[i]) continue;
+                boolean exactSep = " ".equals(sepGroup[i]) || remainderGroup[i].isEmpty();
+                if (!exactSep) continue;
+                if (looksLikeTernaryOrLabelContinuation(lines, i, remainderGroup[i])) continue;
+                shouldStrip[i] = true;
+            }
+        } else {
+            // Multi-line block: require genuine monotonic leaked numbering across >= 2 lines
+            int strictlyIncreasingPairs = 0;
+            int contiguousPlusOnePairs = 0;
+            int prevNum = -1;
+            int prevIdx = -1;
+            for (int i = 0; i < n; i++) {
+                if (!matchesCandidate[i]) continue;
+                if (prevNum != -1) {
+                    if (parsedNum[i] > prevNum) {
+                        strictlyIncreasingPairs++;
+                        if (i == prevIdx + 1 && parsedNum[i] == prevNum + 1) {
+                            contiguousPlusOnePairs++;
+                        }
+                    }
+                }
+                prevNum = parsedNum[i];
+                prevIdx = i;
+            }
+
+            boolean blockHasLeakedNumbering = contiguousPlusOnePairs >= 1
+                    || (strictlyIncreasingPairs >= 1 && candidateCount * 2 >= nonBlankOutsideString);
+
+            if (!blockHasLeakedNumbering) {
+                return code;
+            }
+
+            int lastStrippedNum = -1;
+            for (int i = 0; i < n; i++) {
+                if (!matchesCandidate[i]) continue;
+                if (looksLikeTernaryOrLabelContinuation(lines, i, remainderGroup[i])) continue;
+                if (lastStrippedNum == -1 || parsedNum[i] > lastStrippedNum) {
+                    shouldStrip[i] = true;
+                    lastStrippedNum = parsedNum[i];
+                }
             }
         }
+
+        StringBuilder sb = new StringBuilder(code.length());
+        for (int i = 0; i < n; i++) {
+            sb.append(shouldStrip[i] ? remainderGroup[i] : lines[i]);
+            if (i < n - 1) sb.append('\n');
+        }
         return sb.toString();
+    }
+
+    /**
+     * Tracks C# multi-line verbatim (@"...", $@"...", @$"...") and raw string literals ("""...""")
+     * as well as block comments across lines so literal contents are never falsely altered.
+     */
+    private boolean[] computeMultilineStringStartMask(String[] lines) {
+        boolean[] mask = new boolean[lines.length];
+        boolean inVerbatim = false;
+        int rawQuoteCount = 0; // >= 3 when inside a C# raw string literal
+        boolean inBlockComment = false;
+
+        for (int lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+            mask[lineIdx] = inVerbatim || rawQuoteCount >= 3;
+            String line = lines[lineIdx];
+            int len = line.length();
+            int i = 0;
+
+            while (i < len) {
+                if (inBlockComment) {
+                    if (line.charAt(i) == '*' && i + 1 < len && line.charAt(i + 1) == '/') {
+                        inBlockComment = false;
+                        i += 2;
+                    } else {
+                        i++;
+                    }
+                    continue;
+                }
+
+                if (rawQuoteCount >= 3) {
+                    if (line.charAt(i) == '"') {
+                        int run = 0;
+                        while (i + run < len && line.charAt(i + run) == '"') run++;
+                        if (run >= rawQuoteCount) {
+                            rawQuoteCount = 0;
+                        }
+                        i += run;
+                    } else {
+                        i++;
+                    }
+                    continue;
+                }
+
+                if (inVerbatim) {
+                    if (line.charAt(i) == '"') {
+                        if (i + 1 < len && line.charAt(i + 1) == '"') {
+                            i += 2;
+                        } else {
+                            inVerbatim = false;
+                            i++;
+                        }
+                    } else {
+                        i++;
+                    }
+                    continue;
+                }
+
+                char c = line.charAt(i);
+                char next = (i + 1 < len) ? line.charAt(i + 1) : '\0';
+                char next2 = (i + 2 < len) ? line.charAt(i + 2) : '\0';
+
+                if (c == '/' && next == '/') {
+                    break; // rest of line is single-line comment
+                }
+                if (c == '/' && next == '*') {
+                    inBlockComment = true;
+                    i += 2;
+                    continue;
+                }
+                // Raw string literal: optional $... followed by 3+ quotes (e.g., """, $""", $$""")
+                if (c == '$' || c == '"') {
+                    int probe = i;
+                    while (probe < len && line.charAt(probe) == '$') probe++;
+                    if (probe < len && line.charAt(probe) == '"') {
+                        int qRun = 0;
+                        while (probe + qRun < len && line.charAt(probe + qRun) == '"') qRun++;
+                        if (qRun >= 3) {
+                            rawQuoteCount = qRun;
+                            i = probe + qRun;
+                            continue;
+                        }
+                    }
+                }
+                // Verbatim / interpolated verbatim string: @"...", $@"...", @$"..."
+                if (c == '@' && next == '"') {
+                    inVerbatim = true;
+                    i += 2;
+                    continue;
+                }
+                if (((c == '@' && next == '$') || (c == '$' && next == '@')) && next2 == '"') {
+                    inVerbatim = true;
+                    i += 3;
+                    continue;
+                }
+                // Single-line string or char literal
+                if (c == '"' || c == '\'') {
+                    char quote = c;
+                    i++;
+                    while (i < len && line.charAt(i) != quote) {
+                        if (line.charAt(i) == '\\' && i + 1 < len) i += 2;
+                        else i++;
+                    }
+                    if (i < len) i++;
+                    continue;
+                }
+                i++;
+            }
+        }
+        return mask;
+    }
+
+    private boolean looksLikeTernaryOrLabelContinuation(String[] lines, int lineIdx, String remainder) {
+        String prevNonBlank = "";
+        for (int j = lineIdx - 1; j >= 0; j--) {
+            String t = lines[j].trim();
+            if (!t.isEmpty()) {
+                prevNonBlank = t;
+                break;
+            }
+        }
+        if (prevNonBlank.endsWith("?")) {
+            return true;
+        }
+        // Guard against a ternary expression split where "?" appeared on the previous line without a matching ":"
+        if (prevNonBlank.contains("?") && !prevNonBlank.contains(":") && !prevNonBlank.endsWith(";")) {
+            return true;
+        }
+        String remTrim = remainder == null ? "" : remainder.trim();
+        // If remainder starts with a binary/closing token, the leading digits were likely an operand rather than a line number
+        return remTrim.startsWith(")") || remTrim.startsWith("]") || remTrim.startsWith(",") || remTrim.startsWith(";");
     }
 
     private String alignIndentation(

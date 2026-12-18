@@ -11,6 +11,7 @@ import java.awt.event.MouseEvent;
 import java.awt.image.BufferedImage;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Collections;
 import java.util.Locale;
 import java.util.Scanner;
 import java.util.Set;
@@ -667,18 +668,48 @@ public class InteractionController {
             Set<Integer> mentionedSteps,
             Set<Integer> cascadedSteps,
             String cascadeReason) {
+        return awaitCascadeConfirmationGate(
+                mentionedSteps,
+                Collections.emptySet(),
+                Collections.emptySet(),
+                cascadedSteps,
+                Collections.emptySet(),
+                0,
+                cascadeReason);
+    }
+
+    public CascadeDecision awaitCascadeConfirmationGate(
+            Set<Integer> mentionedSteps,
+            Set<Integer> keepUntouchedSteps,
+            Set<Integer> inPlaceRefineSteps,
+            Set<Integer> revertAndReapplySteps,
+            Set<Integer> cancelSteps,
+            int extraTasksCount,
+            String cascadeReason) {
         while (true) {
             printDelimiter();
-            ping("Confirmation needed: your feedback would cascade to other steps.", TrayIcon.MessageType.WARNING);
-            System.out.println("[WARNING: Your Feedback Would Cascade to Other Steps]");
-            System.out.println("  Step(s) directly referenced by guidance: "
+            ping("Confirmation needed: your feedback requires reverting affected step(s).", TrayIcon.MessageType.WARNING);
+            System.out.println("[WARNING: Selective Impact Evaluation — Rollback Required]");
+            System.out.println("  Directly referenced step(s):          "
                     + (mentionedSteps == null || mentionedSteps.isEmpty() ? "(None)" : mentionedSteps));
-            System.out.println("  Additional step(s) that would cascade / require re-execution: "
-                    + (cascadedSteps == null || cascadedSteps.isEmpty() ? "(None)" : cascadedSteps));
-            System.out.println("  Why cascades would happen:\n  "
-                    + (cascadeReason == null || cascadeReason.isBlank() ? "(Unspecified dependency or edit overlap)" : cascadeReason.trim()));
+            System.out.println("  Keep untouched on disk:               "
+                    + (keepUntouchedSteps == null || keepUntouchedSteps.isEmpty() ? "(None)" : keepUntouchedSteps));
+            System.out.println("  Refine / extend in-place (NO revert): "
+                    + (inPlaceRefineSteps == null || inPlaceRefineSteps.isEmpty() ? "(None)" : inPlaceRefineSteps));
+            System.out.println("  Revert & re-apply:                    "
+                    + (revertAndReapplySteps == null || revertAndReapplySteps.isEmpty() ? "(None)" : revertAndReapplySteps));
+            if (cancelSteps != null && !cancelSteps.isEmpty()) {
+                System.out.println("  Cancel & drop:                        " + cancelSteps);
+            }
+            if (extraTasksCount > 0) {
+                System.out.println("  New additive extra task(s):           " + extraTasksCount);
+            }
+            System.out.println("  Why rollback is needed:\n  "
+                    + (cascadeReason == null || cascadeReason.isBlank()
+                        ? "(Existing diff lines must be removed/rewritten or physically overlap a reverted hunk)"
+                        : cascadeReason.trim()));
             System.out.println("\nChoose an option:");
-            System.out.println("  y = proceed with cascading rollback and re-execution");
+            System.out.println("  y = proceed with selective rollback & chronological update");
             System.out.println("  g = change/revise your guidance");
             System.out.println("  n = cancel feedback and keep current changes untouched");
             System.out.print("> ");

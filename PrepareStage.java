@@ -160,6 +160,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
         boolean atGate = false;
         String finalManifest = "";
         boolean resumingMidScan = false;
+        boolean fellBackToNoThink = false;
 
         Set<String> restoredMissing = new LinkedHashSet<>();
         Set<String> restoredSeeds = new LinkedHashSet<>();
@@ -185,6 +186,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                         st.get("activeMaxSummaryChunkChars"), activeMaxSummaryChunkChars);
                 atGate = StageCheckpointManager.parseBoolOrDefault(st.get("atGate"), false);
                 finalManifest = st.getOrDefault("finalManifest", "");
+                fellBackToNoThink = StageCheckpointManager.parseBoolOrDefault(st.get("fellBackToNoThink"), false);
 
                 restoredMissing.addAll(StageCheckpointManager.decodeStringList(st.get("missingSummaries")));
                 restoredSeeds.addAll(StageCheckpointManager.decodeStringList(st.get("seedFiles")));
@@ -227,6 +229,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                 Map<String, String> initialHintsByFileLower;
 
                 if (resumingMidScan) {
+                    resetThinkFallbackFlag();
                     missingSummaries = new LinkedHashSet<>(restoredMissing);
                     seedFiles = new LinkedHashSet<>(restoredSeeds);
                     queue = new ArrayDeque<>(restoredQueue);
@@ -247,6 +250,8 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                     resumingMidScan = false;
                     System.out.printf("[Prepare Resume] Continuing scan with %d remaining file(s) in queue...%n", queue.size());
                 } else {
+                    resetThinkFallbackFlag();
+                    fellBackToNoThink = false;
                     missingSummaries = new LinkedHashSet<>();
                     queue = new ArrayDeque<>();
                     visitedFiles = new LinkedHashSet<>();
@@ -344,10 +349,11 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                 Set<String> dropFilesLower = collectFilesByMode(filePlansByLower, FileActionMode.DROP);
                 Set<String> replaceFilesLower = collectFilesByMode(filePlansByLower, FileActionMode.REPLACE);
 
+                fellBackToNoThink = fellBackToNoThink || didTurnFallbackToNoThink();
                 publishCheckpoint(
                         "Scanning workspace summaries (" + visitedFiles.size() + " scanned, " + queue.size() + " queued)",
                         contextRelevantItems, latestTurnGuidance, isGuidedTurn, ledger.getMergedPrepareGuidance(),
-                        false, "", missingSummaries, seedFiles, queue, visitedFiles,
+                        false, "", fellBackToNoThink, missingSummaries, seedFiles, queue, visitedFiles,
                         aggregatedRelevantItems.toString(), filePlansByLower, dropItemsLower,
                         findUsagesTokens, usageScopeFiles, initialHintsByFileLower);
 
@@ -370,10 +376,11 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                     SummarizerEngine.ParsedSummaryFile parsed = index.lowerFileToParsed().get(lowerKey);
                     if (sumPath == null || parsed == null) {
                         missingSummaries.add(canonicalFile);
+                        fellBackToNoThink = fellBackToNoThink || didTurnFallbackToNoThink();
                         publishCheckpoint(
                                 "Scanned " + visitedFiles.size() + " file(s), " + queue.size() + " queued",
                                 contextRelevantItems, latestTurnGuidance, isGuidedTurn, ledger.getMergedPrepareGuidance(),
-                                false, "", missingSummaries, seedFiles, queue, visitedFiles,
+                                false, "", fellBackToNoThink, missingSummaries, seedFiles, queue, visitedFiles,
                                 aggregatedRelevantItems.toString(), filePlansByLower, dropItemsLower,
                                 findUsagesTokens, usageScopeFiles, initialHintsByFileLower);
                         continue;
@@ -407,10 +414,11 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                                 canonicalFile, keepFilesLower, dropFilesLower);
                     }
 
+                    fellBackToNoThink = fellBackToNoThink || didTurnFallbackToNoThink();
                     publishCheckpoint(
                             "Scanned " + canonicalFile + " (" + visitedFiles.size() + " done, " + queue.size() + " queued)",
                             contextRelevantItems, latestTurnGuidance, isGuidedTurn, ledger.getMergedPrepareGuidance(),
-                            false, "", missingSummaries, seedFiles, queue, visitedFiles,
+                            false, "", fellBackToNoThink, missingSummaries, seedFiles, queue, visitedFiles,
                             aggregatedRelevantItems.toString(), filePlansByLower, dropItemsLower,
                             findUsagesTokens, usageScopeFiles, initialHintsByFileLower);
                 }
@@ -440,13 +448,14 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                 String cleanedManifest = filterRedundantClassSpans(combinedManifest);
                 finalManifest = enrichManifestWithCompactSnippets(cleanedManifest);
                 restoredMissing = new LinkedHashSet<>(missingSummaries);
+                fellBackToNoThink = fellBackToNoThink || didTurnFallbackToNoThink();
                 atGate = true;
             }
 
             publishCheckpoint(
                     "Awaiting user approval at Prepare Gate",
                     contextRelevantItems, latestTurnGuidance, isGuidedTurn, ledger.getMergedPrepareGuidance(),
-                    true, finalManifest, missingSummaries, Collections.emptySet(), Collections.emptyList(),
+                    true, finalManifest, fellBackToNoThink, missingSummaries, Collections.emptySet(), Collections.emptyList(),
                     Collections.emptySet(), "", Collections.emptyMap(), Collections.emptySet(),
                     Collections.emptySet(), Collections.emptySet(), Collections.emptyMap());
 
@@ -463,6 +472,11 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                 }
             }
 
+            if (fellBackToNoThink) {
+                System.out.println("\n[Notice] Stage 2 (Prepare) hit maxReasoningChunks and fell back to no-think mode on one or more thinking calls.");
+                System.out.println("         Review the relevant items list carefully, press 'r' to retry, or increase maxReasoningChunks.");
+            }
+
             InteractionController.StageGateDecision decision = interaction.awaitStageGate("Prepare", "Plan");
             switch (decision.type()) {
                 case YES -> {
@@ -471,10 +485,12 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                 case RETRY -> {
                     atGate = false;
                     finalManifest = "";
+                    fellBackToNoThink = false;
+                    resetThinkFallbackFlag();
                     publishCheckpoint(
                             "Retrying Prepare scan",
                             contextRelevantItems, latestTurnGuidance, isGuidedTurn, ledger.getMergedPrepareGuidance(),
-                            false, "", Collections.emptySet(), Collections.emptySet(), Collections.emptyList(),
+                            false, "", false, Collections.emptySet(), Collections.emptySet(), Collections.emptyList(),
                             Collections.emptySet(), "", Collections.emptyMap(), Collections.emptySet(),
                             Collections.emptySet(), Collections.emptySet(), Collections.emptyMap());
                 }
@@ -490,10 +506,12 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                     isGuidedTurn = true;
                     atGate = false;
                     finalManifest = "";
+                    fellBackToNoThink = false;
+                    resetThinkFallbackFlag();
                     publishCheckpoint(
                             "Re-scanning with updated Prepare guidance",
                             contextRelevantItems, latestTurnGuidance, isGuidedTurn, ledger.getMergedPrepareGuidance(),
-                            false, "", Collections.emptySet(), Collections.emptySet(), Collections.emptyList(),
+                            false, "", false, Collections.emptySet(), Collections.emptySet(), Collections.emptyList(),
                             Collections.emptySet(), "", Collections.emptyMap(), Collections.emptySet(),
                             Collections.emptySet(), Collections.emptySet(), Collections.emptyMap());
                 }
@@ -558,7 +576,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
         }
 
         try {
-            String raw = llamaClient.chatCompletion(sysPrompt, userPrompt);
+            String raw = callThinkTracked(sysPrompt, userPrompt);
             return parseUpfrontTriageHints(raw, index);
         } catch (LlamaClient.ContextLimitExceededException cle) {
             if (candidateFiles.size() >= 2 && depth < getActiveMaxContextSplitDepth()) {
@@ -594,7 +612,6 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                 }
             }
 
-            // Summarize field types by frequency (e.g., PictureBox(5), Label(17), TextBox(15))
             Map<String, Integer> fieldTypeCounts = new LinkedHashMap<>();
             List<String> methodNames = new ArrayList<>();
             for (VerbatimSummaryEntry e : entries) {
@@ -842,7 +859,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
         }
 
         try {
-            String raw = llamaClient.chatCompletion(sysPrompt, userPrompt);
+            String raw = callThinkTracked(sysPrompt, userPrompt);
             return parseGuidanceRoute(raw, latestTurnGuidance, contextRelevantItems, index, missingSummaries);
         } catch (LlamaClient.ContextLimitExceededException cle) {
             System.out.println("  [Prepare Guided] WARNING: Guidance router hit context budget; using fallback route.");
@@ -891,7 +908,6 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
         String usagesRaw = extractLineStartSection(norm, "FIND_USAGES_OF:", routerHeaders);
         String usageScopeRaw = extractLineStartSection(norm, "USAGE_SCOPE_FILES:", routerHeaders);
 
-        // If the model omitted the FILE_ACTIONS: header, scan norm for explicit action lines directly
         boolean usedHeaderFallback = false;
         if (actionsBlock.isBlank()) {
             actionsBlock = norm;
@@ -933,7 +949,6 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
             } else if (mode == FileActionMode.KEEP || mode == FileActionMode.DROP) {
                 fileToken = rest;
             } else {
-                // Tolerant fallback when '|' was replaced by ':', ' - ', ' -> ', or space after filename
                 Matcher fm = CS_FILE_MENTION_PATTERN.matcher(rest);
                 if (fm.find()) {
                     fileToken = fm.group(1).trim();
@@ -1044,10 +1059,6 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
         return new GuidanceRoute(plansByLower, dropItemsLower, findUsagesTokens, usageScopeFiles);
     }
 
-    /**
-     * Explicit fallback if the router hits context limits or produces zero actionable lines:
-     * uses REPLACE on mentioned/current files so both removals and additions are applied (never silently ignored).
-     */
     private GuidanceRoute buildFallbackGuidanceRoute(
             String latestTurnGuidance,
             String contextRelevantItems,
@@ -1242,10 +1253,6 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
         return sb.toString().trim();
     }
 
-    /**
-     * Includes C# variable types (e.g., TextBox, Label, PictureBox) next to every VARIABLE item
-     * so the router can accurately identify UI control categories.
-     */
     private String formatCompactIndexByFile(String manifest, WorkspaceSummaryIndex index) {
         List<Utils.ManifestEntry> items = Utils.parseManifestItems(manifest);
         if (items.isEmpty()) return "";
@@ -1337,7 +1344,6 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
             lhs = lhs.substring(0, lhs.length() - 1).trim();
         }
 
-        // Strip leading C# modifiers
         while (true) {
             int sp = lhs.indexOf(' ');
             if (sp <= 0) break;
@@ -1349,7 +1355,6 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
             }
         }
 
-        // Separate trailing variable identifier from its type
         Matcher tailIdent = Pattern.compile("^(.*?)\\s+(@?[A-Za-z_][A-Za-z0-9_]*)$").matcher(lhs);
         if (tailIdent.matches()) {
             String rawType = tailIdent.group(1).trim();
@@ -1432,6 +1437,8 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
             Set<String> rescanReplaceFilesLower) {
 
         Map<String, String> mergedByKey = new LinkedHashMap<>();
+        Map<String, String> priorReplaceExtraByKey = new LinkedHashMap<>();
+        Set<String> priorManifestBareNamesLower = new HashSet<>();
 
         if (previousManifest != null && !previousManifest.isBlank()) {
             for (String rawLine : previousManifest.split("\\r?\\n")) {
@@ -1443,9 +1450,20 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                 String file = ensureCsExtension(m.group(1).trim());
                 String fileLower = file.toLowerCase(Locale.ROOT);
                 String name = m.group(3).trim();
+                String bareLower = Utils.extractBareIdentifier(name).toLowerCase(Locale.ROOT);
+                if (!bareLower.isEmpty()) {
+                    priorManifestBareNamesLower.add(bareLower);
+                }
 
-                if (rescanReplaceFilesLower != null && rescanReplaceFilesLower.contains(fileLower)) continue;
                 if (isItemExplicitlyDropped(file, name, dropFilesLower, dropItemsLower)) continue;
+
+                if (rescanReplaceFilesLower != null && rescanReplaceFilesLower.contains(fileLower)) {
+                    String priorExtra = Utils.extractManifestField(line, "EXTRA_INFO");
+                    if (!priorExtra.isBlank()) {
+                        priorReplaceExtraByKey.putIfAbsent(extractItemKey(line), priorExtra);
+                    }
+                    continue;
+                }
                 mergedByKey.putIfAbsent(extractItemKey(line), line);
             }
         }
@@ -1471,7 +1489,81 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
             }
         }
 
+        // Preserve non-stale EXTRA_INFO on surviving REPLACE items when the fresh scan left EXTRA_INFO empty
+        if (!priorReplaceExtraByKey.isEmpty() && !mergedByKey.isEmpty()) {
+            Set<String> survivingBareNamesLower = new HashSet<>();
+            for (String line : mergedByKey.values()) {
+                Matcher m = Utils.MANIFEST_ITEM_PATTERN.matcher(line);
+                if (!m.find()) continue;
+                String bareLower = Utils.extractBareIdentifier(m.group(3).trim()).toLowerCase(Locale.ROOT);
+                if (!bareLower.isEmpty()) {
+                    survivingBareNamesLower.add(bareLower);
+                }
+            }
+
+            Set<String> removedManifestBareNamesLower = new HashSet<>(priorManifestBareNamesLower);
+            removedManifestBareNamesLower.removeAll(survivingBareNamesLower);
+
+            for (var entry : mergedByKey.entrySet()) {
+                String priorExtra = priorReplaceExtraByKey.get(entry.getKey());
+                if (priorExtra == null || priorExtra.isBlank()) continue;
+
+                String currentLine = entry.getValue();
+                if (!Utils.extractManifestField(currentLine, "EXTRA_INFO").isBlank()) continue;
+
+                String prunedExtra = pruneStaleUsesInExtraInfo(
+                        priorExtra, removedManifestBareNamesLower, dropItemsLower);
+                if (prunedExtra.isBlank()) continue;
+
+                Matcher m = Utils.MANIFEST_ITEM_PATTERN.matcher(currentLine);
+                if (m.find()) {
+                    int s = Integer.parseInt(m.group(4));
+                    int e = m.group(5) != null ? Integer.parseInt(m.group(5)) : s;
+                    String existingSummary = Utils.extractManifestField(currentLine, "SUMMARY");
+                    if (existingSummary.isBlank()) {
+                        existingSummary = Utils.extractManifestField(currentLine, "SUMMARY_EXCERPT");
+                    }
+                    entry.setValue(formatManifestEntry(
+                            m.group(1).trim(), m.group(2).trim(), m.group(3).trim(),
+                            s, e, existingSummary, prunedExtra));
+                }
+            }
+        }
+
         return String.join("\n", mergedByKey.values());
+    }
+
+    private String pruneStaleUsesInExtraInfo(
+            String priorExtra,
+            Set<String> removedManifestBareNamesLower,
+            Set<String> dropItemsLower) {
+        if (priorExtra == null || priorExtra.isBlank()) return "";
+        List<String> keptClauses = new ArrayList<>();
+        for (String rawClause : priorExtra.split(";")) {
+            String clause = rawClause.trim();
+            if (clause.isEmpty()) continue;
+            if (clause.toLowerCase(Locale.ROOT).startsWith("uses:")) {
+                String body = clause.substring("uses:".length()).trim();
+                List<String> keptSyms = new ArrayList<>();
+                for (String sym : body.split(",")) {
+                    String s = sym.trim();
+                    if (s.isEmpty()) continue;
+                    String bareLower = Utils.extractBareIdentifier(s).toLowerCase(Locale.ROOT);
+                    boolean removed = (!bareLower.isEmpty() && removedManifestBareNamesLower.contains(bareLower))
+                            || (!bareLower.isEmpty() && dropItemsLower != null && dropItemsLower.contains(bareLower))
+                            || (dropItemsLower != null && dropItemsLower.contains(s.toLowerCase(Locale.ROOT)));
+                    if (!removed) {
+                        keptSyms.add(s);
+                    }
+                }
+                if (!keptSyms.isEmpty()) {
+                    keptClauses.add("Uses: " + String.join(", ", keptSyms));
+                }
+            } else {
+                keptClauses.add(clause);
+            }
+        }
+        return String.join("; ", keptClauses);
     }
 
     private String supplementWithWorkspaceSymbolUsagesNoLlm(
@@ -1666,9 +1758,6 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                 lowerTypeToFiles);
     }
 
-    /**
-     * Sorts base files (e.g., Form1.summary -> Form1.cs) before dotted partials (Form1.Designer.summary).
-     */
     private static int compareSummaryPathsBaseFirst(Path a, Path b) {
         String sa = a.getFileName().toString().toLowerCase(Locale.ROOT);
         String sb = b.getFileName().toString().toLowerCase(Locale.ROOT);
@@ -1945,10 +2034,6 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
     // PHASE 1 TRIAGE & PHASE 2 SELECTION (VERTICAL VARIABLES + CONCRETE HINTS)
     // =========================================================================
 
-    /**
-     * Expands dense single-line `VARIABLES: T1 a [Line 1], T2 b [Line 2], ...` walls
-     * into one variable per line so no-think and think scans can read every field type clearly.
-     */
     private String formatSummaryChunkForLlm(String summaryChunk) {
         if (summaryChunk == null || summaryChunk.isBlank()) return "";
         StringBuilder sb = new StringBuilder(summaryChunk.length() + 256);
@@ -2106,7 +2191,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
         }
 
         String raw = useThink
-                ? llamaClient.chatCompletion(sysPrompt, userPrompt.toString())
+                ? callThinkTracked(sysPrompt, userPrompt.toString())
                 : llamaClient.chatCompletionNoThink(sysPrompt, userPrompt.toString());
         String normalized = stripMarkdownLabels(raw);
 
@@ -2206,7 +2291,6 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                             .append(fileInstruction).append("\n\n");
                 userPromptSb.append("=== APPROVED UNDERSTANDING (BACKGROUND REFERENCE — IGNORE ANY PART CONTRADICTED ABOVE) ===\n")
                             .append(ledger.getPrepareUnderstandingSlice()).append("\n\n");
-                // Intentionally omit PREVIOUS ITEMS IN THIS FILE in REPLACE mode so excluded items are not parroted back.
             } else {
                 sysPrompt = """
                     Find ONLY the NEW / ADDITIONAL item(s) in FILE SUMMARY CHUNK that specifically match ADD-SEARCH INSTRUCTION below.
@@ -2269,7 +2353,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
                     .append(formattedChunk);
 
         String raw = useThink
-                ? llamaClient.chatCompletion(sysPrompt, userPromptSb.toString())
+                ? callThinkTracked(sysPrompt, userPromptSb.toString())
                 : llamaClient.chatCompletionNoThink(sysPrompt, userPromptSb.toString());
         String normalized = stripMarkdownLabels(raw);
 
@@ -2576,6 +2660,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
             String mergedPrepareGuidance,
             boolean atGate,
             String finalManifest,
+            boolean fellBackToNoThink,
             Collection<String> missingSummaries,
             Collection<String> seedFiles,
             Collection<String> queue,
@@ -2595,6 +2680,7 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
         st.put("activeMaxSummaryChunkChars", String.valueOf(activeMaxSummaryChunkChars));
         st.put("atGate", String.valueOf(atGate));
         st.put("finalManifest", finalManifest == null ? "" : finalManifest);
+        st.put("fellBackToNoThink", String.valueOf(fellBackToNoThink));
         st.put("missingSummaries", StageCheckpointManager.encodeStringCollection(missingSummaries));
         st.put("seedFiles", StageCheckpointManager.encodeStringCollection(seedFiles));
         st.put("queue", StageCheckpointManager.encodeStringCollection(queue));
@@ -2621,7 +2707,6 @@ public class PrepareStage extends AbstractWorkflowStage<PrepareStage.Input, Stri
             line = line.replaceFirst("^(?:[-*•]|\\d+[.)])\\s*", "").trim();
 
             if (!line.contains("|")) {
-                // Fallback for non-pipe lines copied directly from the vertical summary list (e.g., `Type name [Line 694]`)
                 if (!pinnedFile.isEmpty()) {
                     Matcher rm = RAW_ITEM_FALLBACK_PATTERN.matcher(line);
                     if (rm.matches()) {

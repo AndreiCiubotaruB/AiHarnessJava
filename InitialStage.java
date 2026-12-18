@@ -44,6 +44,7 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
         boolean atGate = false;
         String proposedUnderstanding = "";
         String ambiguities = "";
+        boolean fellBackToNoThink = false;
 
         if (checkpointManager != null) {
             Optional<StageCheckpointManager.CheckpointData> resumed =
@@ -58,6 +59,7 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
                 atGate = StageCheckpointManager.parseBoolOrDefault(st.get("atGate"), false);
                 proposedUnderstanding = st.getOrDefault("proposedUnderstanding", "");
                 ambiguities = st.getOrDefault("ambiguities", "");
+                fellBackToNoThink = StageCheckpointManager.parseBoolOrDefault(st.get("fellBackToNoThink"), false);
                 System.out.printf("[Resume] Restored Stage 1 at Iteration %d (%s).%n",
                         iteration, atGate ? "awaiting user approval" : "generating understanding");
             }
@@ -65,9 +67,10 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
 
         while (true) {
             if (!atGate) {
+                resetThinkFallbackFlag();
                 System.out.printf("%n--- STAGE 1: INITIAL UNDERSTANDING (Iteration %d) ---%n", iteration);
                 publishCheckpoint("Generating understanding (Iteration " + iteration + ")",
-                        latestUnderstanding, retryBaselineUnderstanding, latestGuidance, iteration, false, "", "");
+                        latestUnderstanding, retryBaselineUnderstanding, latestGuidance, iteration, false, "", "", false);
 
                 UnderstandingOutput result = generateUnderstandingWithRecovery(
                         latestUnderstanding, latestGuidance, initialSplitDepth);
@@ -76,11 +79,18 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
                         ? latestUnderstanding
                         : result.understanding();
                 ambiguities = result.ambiguities();
+                fellBackToNoThink = didTurnFallbackToNoThink();
                 atGate = true;
             }
 
             publishCheckpoint("Awaiting user approval at Stage 1 Gate (Iteration " + iteration + ")",
-                    latestUnderstanding, retryBaselineUnderstanding, latestGuidance, iteration, true, proposedUnderstanding, ambiguities);
+                    latestUnderstanding, retryBaselineUnderstanding, latestGuidance, iteration, true,
+                    proposedUnderstanding, ambiguities, fellBackToNoThink);
+
+            if (fellBackToNoThink) {
+                System.out.println("\n[Notice] Stage 1 hit maxReasoningChunks and fell back to no-think mode on one or more thinking calls.");
+                System.out.println("         Review the proposed understanding/ambiguities carefully, press 'r' to retry, or increase maxReasoningChunks.");
+            }
 
             InteractionController.InitialDecision decision = interaction.awaitInitialStageGate(
                     iteration,
@@ -99,12 +109,11 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
                     atGate = false;
                     proposedUnderstanding = "";
                     ambiguities = "";
+                    fellBackToNoThink = false;
                     publishCheckpoint("Retrying understanding from baseline (Iteration " + iteration + ")",
-                            latestUnderstanding, retryBaselineUnderstanding, latestGuidance, iteration, false, "", "");
+                            latestUnderstanding, retryBaselineUnderstanding, latestGuidance, iteration, false, "", "", false);
                 }
                 case GUIDANCE -> {
-                    // Preserve the pre-draft baseline on the first guidance turn so 'r' never regenerates from an unapproved draft;
-                    // on subsequent guidance turns, promote the prior understanding that already incorporated earlier guidance.
                     if (!latestGuidance.isBlank()) {
                         retryBaselineUnderstanding = proposedUnderstanding;
                     }
@@ -114,8 +123,9 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
                     atGate = false;
                     proposedUnderstanding = "";
                     ambiguities = "";
+                    fellBackToNoThink = false;
                     publishCheckpoint("Applying user guidance (Iteration " + iteration + ")",
-                            latestUnderstanding, retryBaselineUnderstanding, latestGuidance, iteration, false, "", "");
+                            latestUnderstanding, retryBaselineUnderstanding, latestGuidance, iteration, false, "", "", false);
                 }
             }
         }
@@ -129,7 +139,8 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
             int iteration,
             boolean atGate,
             String proposedUnderstanding,
-            String ambiguities) {
+            String ambiguities,
+            boolean fellBackToNoThink) {
         if (checkpointManager == null) return;
 
         Map<String, String> st = new LinkedHashMap<>();
@@ -141,6 +152,7 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
         st.put("atGate", String.valueOf(atGate));
         st.put("proposedUnderstanding", proposedUnderstanding == null ? "" : proposedUnderstanding);
         st.put("ambiguities", ambiguities == null ? "" : ambiguities);
+        st.put("fellBackToNoThink", String.valueOf(fellBackToNoThink));
         checkpointManager.updateLiveSnapshot(getStageNumber(), getStageName(), spotSummary, st);
     }
 
@@ -182,6 +194,7 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
                 - Keep each numbered item concise, concrete, and self-contained (avoid verbose narrative paragraphs).
                 - Every distinct operation, layout/logic rule, and file responsibility MUST appear under REQUIREMENTS_AND_RULES.
                 - Every strict invariant, naming constraint, no-regression rule, and verification condition MUST appear under CONSTRAINTS_AND_ACCEPTANCE.
+                - Start UNDERSTANDING: immediately with SCOPE_AND_FILES: (do not write an introductory paragraph before SCOPE_AND_FILES:).
                 Output strictly in this plain-text format (no Markdown headings or bold on section headers):
                 UNDERSTANDING:
                 SCOPE_AND_FILES:
@@ -225,7 +238,7 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
             System.out.println("  [Stage 1] Pass 2/2: Checking for ambiguities (thinking)...");
             String ambiguityPayload = "USER PROMPT:\n" + latestUnderstanding
                     + "\n\nSTRUCTURED SPECIFICATION:\n" + understanding;
-            String ambiguityResponse = llamaClient.chatCompletion(ambiguitySysPrompt, ambiguityPayload);
+            String ambiguityResponse = callThinkTracked(ambiguitySysPrompt, ambiguityPayload);
             String normalizedAmb = stripMarkdownLabels(ambiguityResponse);
             String ambiguities = extractBlockAfter(normalizedAmb, "AMBIGUITIES:");
             if (ambiguities.isBlank()) {
@@ -259,7 +272,7 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
 
         String userPayload = "PREVIOUS UNDERSTANDING:\n" + latestUnderstanding + "\n\n"
                 + "LATEST GUIDANCE PROMPT:\n" + latestGuidance;
-        String response = llamaClient.chatCompletion(guidedSysPrompt, userPayload);
+        String response = callThinkTracked(guidedSysPrompt, userPayload);
         String normalizedGuided = stripMarkdownLabels(response);
 
         String ambiguities = extractBlockAfter(normalizedGuided, "AMBIGUITIES:");
@@ -363,6 +376,12 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
         }
 
         StringBuilder sb = new StringBuilder();
+        String p1 = m1.getOrDefault(PromptLedger.SECTION_PREAMBLE, "").trim();
+        String p2 = m2.getOrDefault(PromptLedger.SECTION_PREAMBLE, "").trim();
+        String chosenPreamble = !p1.isEmpty() ? p1 : p2;
+        if (!chosenPreamble.isEmpty()) {
+            sb.append(chosenPreamble).append("\n\n");
+        }
         appendMergedSection(sb, PromptLedger.SECTION_SCOPE, m1.get(PromptLedger.SECTION_SCOPE), m2.get(PromptLedger.SECTION_SCOPE));
         appendMergedSection(sb, PromptLedger.SECTION_REQUIREMENTS, m1.get(PromptLedger.SECTION_REQUIREMENTS), m2.get(PromptLedger.SECTION_REQUIREMENTS));
         appendMergedSection(sb, PromptLedger.SECTION_CONSTRAINTS, m1.get(PromptLedger.SECTION_CONSTRAINTS), m2.get(PromptLedger.SECTION_CONSTRAINTS));

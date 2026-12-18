@@ -20,6 +20,7 @@ public abstract class AbstractWorkflowStage<I, O> {
     protected final Set<Path> activeTrackedFiles;
     protected final Path limitsFilePath;
     protected int activeMaxContextSplitDepth;
+    protected boolean lastTurnFellBackToNoThink = false;
 
     protected AbstractWorkflowStage(
             Path workspaceDir,
@@ -47,6 +48,38 @@ public abstract class AbstractWorkflowStage<I, O> {
 
     protected int getActiveMaxContextSplitDepth() {
         return activeMaxContextSplitDepth;
+    }
+
+    protected void resetThinkFallbackFlag() {
+        this.lastTurnFellBackToNoThink = false;
+    }
+
+    protected boolean didTurnFallbackToNoThink() {
+        return this.lastTurnFellBackToNoThink;
+    }
+
+    protected void recordThinkFallbackIfOccurred() {
+        if (llamaClient.didLastCompletionFallbackToNoThink()) {
+            this.lastTurnFellBackToNoThink = true;
+        }
+    }
+
+    protected String callThinkTracked(String systemPrompt, String userPrompt) {
+        String response = llamaClient.chatCompletion(systemPrompt, userPrompt);
+        recordThinkFallbackIfOccurred();
+        return response;
+    }
+
+    protected String callThinkTracked(String systemPrompt, String userPrompt, int customMaxTokens) {
+        String response = llamaClient.chatCompletion(systemPrompt, userPrompt, customMaxTokens);
+        recordThinkFallbackIfOccurred();
+        return response;
+    }
+
+    protected String callThinkCodeTracked(String systemPrompt, String userPrompt) {
+        String response = llamaClient.chatCompletionCode(systemPrompt, userPrompt);
+        recordThinkFallbackIfOccurred();
+        return response;
     }
 
     /**

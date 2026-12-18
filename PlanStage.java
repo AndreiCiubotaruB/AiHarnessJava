@@ -160,7 +160,6 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
     private int forcedManifestSplitDepth = 0;
     private int activeMaxLandmarksPerChunk;
     private int activeMaxSectionAnchorChunkChars;
-    private boolean currentTurnFellBackToNoThink = false;
     private StageCheckpointManager checkpointManager;
 
     public PlanStage(
@@ -189,18 +188,6 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
     @Override
     public String getStageName() {
         return "Plan Stage";
-    }
-
-    /**
-     * Wrapper for every Stage 3 think call so any ReasoningRunawayException -> no-think
-     * fallback (including in recursive splits or loops) is faithfully recorded.
-     */
-    private String callThinkTracked(String sysPrompt, String userPrompt) {
-        String response = llamaClient.chatCompletion(sysPrompt, userPrompt);
-        if (llamaClient.didLastCompletionFallbackToNoThink()) {
-            this.currentTurnFellBackToNoThink = true;
-        }
-        return response;
     }
 
     @Override
@@ -272,7 +259,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
 
         while (true) {
             if (!atGate) {
-                this.currentTurnFellBackToNoThink = false;
+                resetThinkFallbackFlag();
                 System.out.printf("%n--- STAGE 3: PLAN (Iteration %d) ---%n", userIteration);
 
                 publishCheckpoint("Generating plan (Iteration " + userIteration + ")",
@@ -434,7 +421,7 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                 reviewNotes.addAll(det.warnings());
 
                 // Only run the no-think advisory check when any think call actually fell back to no-think mode
-                if (this.currentTurnFellBackToNoThink) {
+                if (didTurnFallbackToNoThink()) {
                     reviewNotes.add("- [Notice] Plan generation hit maxReasoningChunks and fell back to no-think mode. Review carefully, press 'r' to retry, or increase maxReasoningChunks.");
                     if (det.hardErrors().isEmpty()) {
                         String quickAdvisory = runQuickNoThinkSanityCheck(
@@ -529,11 +516,6 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
     // PHASE 3A & 3B: BUDGET-GATED SIFTING & ON-DEMAND LIVE CODE INSPECTION
     // =========================================================================
 
-    /**
-     * Sifts manifest items into EDIT_TARGETS / READ_ONLY_CONTEXT / DEFERRED ONLY when the formatted
-     * manifest actually exceeds maxSummaryChunkChars (so compact manifests pass straight to think intact).
-     * Even when sifted, DEFERRED items remain visible via a compact 1-line index and full catalogs stay in memory.
-     */
     private SiftedManifest siftManifestIfNeeded(
             List<Utils.ManifestEntry> manifestItems,
             String focusText,
@@ -547,7 +529,6 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             return new SiftedManifest(List.copyOf(manifestItems), Collections.emptyList(), Collections.emptyList());
         }
 
-        // Deterministically pin any symbol explicitly named in focusText so no-think sifting can never hide it
         Set<String> pinnedKeys = new LinkedHashSet<>();
         for (Utils.ManifestEntry item : manifestItems) {
             if (item.bareName().length() >= 3 && Utils.containsWholeIdentifier(focusText, item.bareName(), true)) {
@@ -766,7 +747,6 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             return withSummaries.toString().trim();
         }
 
-        // Fall back to line-bounded index (never cutting mid-line)
         StringBuilder indexOnly = new StringBuilder();
         int omitted = 0;
         for (Utils.ManifestEntry item : readOnlyContext) {
@@ -786,10 +766,6 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         return indexOnly.toString().trim();
     }
 
-    /**
-     * Compact 1-line-per-file index of DEFERRED items so the think planner still knows every
-     * Stage 2 symbol exists on disk without paying full summary tokens for peripheral entries.
-     */
     private String formatDeferredIndexForPrompt(List<Utils.ManifestEntry> deferredItems) {
         if (deferredItems == null || deferredItems.isEmpty()) return "";
         Map<String, List<String>> byFile = new LinkedHashMap<>();
@@ -808,10 +784,6 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         return sb.toString().trim();
     }
 
-    /**
-     * Reads compact live C# slices on demand ONLY for EDIT_TARGETS whose .summary is marked
-     * '| truncated' or compact field/enum declarations, strictly bounded by maxReferenceContextChars.
-     */
     private String buildTargetedLiveCodeExcerpts(
             List<Utils.ManifestEntry> editTargets,
             String focusText) {

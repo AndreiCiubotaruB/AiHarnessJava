@@ -20,7 +20,8 @@ public class VerifyStep extends AbstractWorkflowStage<VerifyStep.Input, VerifySt
             boolean backtrackNeeded,
             Set<Integer> backtrackTargetSteps,
             String backtrackReason,
-            String summary) {}
+            String summary,
+            boolean fellBackToNoThink) {}
 
     public record GlobalCheckResult(
             boolean passed,
@@ -86,6 +87,7 @@ public class VerifyStep extends AbstractWorkflowStage<VerifyStep.Input, VerifySt
             String stepGuidance,
             String antiCycleNote) {
 
+        resetThinkFallbackFlag();
         String stepDiff = rec.stepDiff() == null ? "" : rec.stepDiff().trim();
 
         String sysPrompt = """
@@ -149,8 +151,8 @@ public class VerifyStep extends AbstractWorkflowStage<VerifyStep.Input, VerifySt
             verifyPrompt = basePrompt + "=== PER-BATCH STEP DIFF FINDINGS ===\n" + batchFindings;
         }
 
-        String response = llamaClient.chatCompletion(sysPrompt, verifyPrompt);
-        return parseStepVerifyResponse(response);
+        String response = callThinkTracked(sysPrompt, verifyPrompt);
+        return parseStepVerifyResponse(response, didTurnFallbackToNoThink());
     }
 
     // =========================================================================
@@ -390,13 +392,13 @@ public class VerifyStep extends AbstractWorkflowStage<VerifyStep.Input, VerifySt
                        .append("=== DIFF BATCH ").append(i + 1).append("/").append(batches.size()).append(" ===\n")
                        .append(batches.get(i));
 
-            String batchOut = llamaClient.chatCompletion(batchSysPrompt, batchPrompt.toString());
+            String batchOut = callThinkTracked(batchSysPrompt, batchPrompt.toString());
             findings.append("--- Batch ").append(i + 1).append(" ---\n").append(batchOut.trim()).append("\n\n");
         }
         return findings.toString().trim();
     }
 
-    private StepVerifyResult parseStepVerifyResponse(String response) {
+    private StepVerifyResult parseStepVerifyResponse(String response, boolean fellBackToNoThink) {
         String normalized = stripMarkdownLabels(response);
         String verdict = extractField(normalized, "VERDICT:").toUpperCase(Locale.ROOT);
         boolean passed = verdict.contains("PASSED") && !verdict.contains("FAILED");
@@ -420,6 +422,7 @@ public class VerifyStep extends AbstractWorkflowStage<VerifyStep.Input, VerifySt
                 btNeeded && !btSteps.isEmpty(),
                 btSteps,
                 btReason,
-                summary);
+                summary,
+                fellBackToNoThink);
     }
 }

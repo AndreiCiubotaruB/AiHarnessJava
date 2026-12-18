@@ -552,6 +552,7 @@ public class DiffAndPatchManager {
             int rebuiltInsertOrReplaceStart = -1;
             int adjustedStartLine = rec.startLine();
             int adjustedEndLine = rec.endLine();
+            int keptSpanEndLine = rec.endLine();
 
             if (canKeep) {
                 if (rec.actionType() == ActionType.CREATE_FILE) {
@@ -561,6 +562,7 @@ public class DiffAndPatchManager {
                         rebuiltInsertOrReplaceStart = 0;
                         adjustedStartLine = 1;
                         adjustedEndLine = Math.max(1, rec.generatedLines().size());
+                        keptSpanEndLine = adjustedEndLine;
                     }
                 } else if (!fileExistsInRebuilt) {
                     canKeep = false;
@@ -575,6 +577,7 @@ public class DiffAndPatchManager {
                             rebuiltInsertOrReplaceStart = mapped;
                             adjustedStartLine = mapped + 1;
                             adjustedEndLine = mapped + 1;
+                            keptSpanEndLine = Math.max(adjustedStartLine, adjustedStartLine + Math.max(0, rec.generatedLines().size() - 1));
                         }
                     } else if (anchorOrigIdx == origSize) {
                         if (origSize > 0 && origToRebuilt.get(origSize - 1) == -1) {
@@ -583,6 +586,7 @@ public class DiffAndPatchManager {
                             rebuiltInsertOrReplaceStart = rebuiltLines.size();
                             adjustedStartLine = rebuiltLines.size() + 1;
                             adjustedEndLine = adjustedStartLine;
+                            keptSpanEndLine = Math.max(adjustedStartLine, adjustedStartLine + Math.max(0, rec.generatedLines().size() - 1));
                         }
                     } else {
                         canKeep = false;
@@ -598,13 +602,41 @@ public class DiffAndPatchManager {
                             rebuiltInsertOrReplaceStart = mapped + 1;
                             adjustedStartLine = mapped + 1;
                             adjustedEndLine = mapped + 1;
+                            int insertedStart = mapped + 2;
+                            keptSpanEndLine = rec.generatedLines().isEmpty()
+                                    ? adjustedStartLine
+                                    : (insertedStart + rec.generatedLines().size() - 1);
                         }
                     } else {
                         canKeep = false;
                     }
                 } else {
                     if (origOldCount == 0) {
-                        canKeep = false;
+                        // Zero-length MODIFY (e.g., editing a previously empty file):
+                        // map its insertion point the same way INSERT_BEFORE maps origStartIdx.
+                        if (origStartIdx >= 0 && origStartIdx < origSize) {
+                            int mapped = origToRebuilt.get(origStartIdx);
+                            if (mapped == -1 || mapped > rebuiltLines.size()) {
+                                canKeep = false;
+                            } else {
+                                rebuiltInsertOrReplaceStart = mapped;
+                                adjustedStartLine = mapped + 1;
+                                // Store endLine = startLine - 1 so future replays preserve origOldCount == 0
+                                adjustedEndLine = adjustedStartLine - 1;
+                                keptSpanEndLine = Math.max(adjustedStartLine, adjustedStartLine + Math.max(0, rec.generatedLines().size() - 1));
+                            }
+                        } else if (origStartIdx == origSize) {
+                            if (origSize > 0 && origToRebuilt.get(origSize - 1) == -1) {
+                                canKeep = false;
+                            } else {
+                                rebuiltInsertOrReplaceStart = rebuiltLines.size();
+                                adjustedStartLine = rebuiltLines.size() + 1;
+                                adjustedEndLine = adjustedStartLine - 1;
+                                keptSpanEndLine = Math.max(adjustedStartLine, adjustedStartLine + Math.max(0, rec.generatedLines().size() - 1));
+                            }
+                        } else {
+                            canKeep = false;
+                        }
                     } else {
                         int firstMapped = origToRebuilt.get(origStartIdx);
                         if (firstMapped == -1 || firstMapped + origOldCount > rebuiltLines.size()) {
@@ -627,6 +659,7 @@ public class DiffAndPatchManager {
                                 rebuiltInsertOrReplaceStart = firstMapped;
                                 adjustedStartLine = firstMapped + 1;
                                 adjustedEndLine = firstMapped + origOldCount;
+                                keptSpanEndLine = Math.max(adjustedStartLine, adjustedStartLine + Math.max(0, rec.generatedLines().size() - 1));
                             }
                         }
                     }
@@ -687,7 +720,7 @@ public class DiffAndPatchManager {
                         rec.anchorLineText()
                 );
                 keptHistory.add(updatedRec);
-                keptSpans.put(rec.stepNumber(), new LiveLineSpan(adjustedStartLine, adjustedEndLine));
+                keptSpans.put(rec.stepNumber(), new LiveLineSpan(adjustedStartLine, Math.max(adjustedStartLine, keptSpanEndLine)));
             }
         }
 
