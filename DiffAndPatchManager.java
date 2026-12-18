@@ -80,6 +80,12 @@ public class DiffAndPatchManager {
     private final Map<Path, OriginalSnapshot> originalSnapshots = new LinkedHashMap<>();
     private final Map<Path, List<AppliedStepRecord>> appliedHistory = new LinkedHashMap<>();
 
+    private volatile boolean rolledBackAll = false;
+
+    public boolean wasRolledBack() {
+        return rolledBackAll;
+    }
+
     private FileFormat detectFileFormat(Path file) throws IOException {
         if (!Files.exists(file)) {
             return new FileFormat(true, "\r\n");
@@ -129,10 +135,86 @@ public class DiffAndPatchManager {
     }
 
     public void initDiffTracking(Set<Path> csFiles) throws IOException {
+        rolledBackAll = false;
         originalSnapshots.clear();
         appliedHistory.clear();
         for (Path csFile : csFiles) {
             trackFileIfAbsent(csFile);
+        }
+    }
+
+    public String exportTrackingState() {
+        StringBuilder sb = new StringBuilder();
+        for (var entry : originalSnapshots.entrySet()) {
+            Path p = entry.getKey();
+            OriginalSnapshot snap = entry.getValue();
+            sb.append("SNAP|")
+              .append(StageCheckpointManager.encodeString(p.toString())).append('|')
+              .append(snap.existed()).append('|')
+              .append(snap.format().hasBom()).append('|')
+              .append(StageCheckpointManager.encodeString(snap.format().lineSeparator())).append('|')
+              .append(StageCheckpointManager.encodeString(
+                      StageCheckpointManager.encodeStringCollection(snap.lines())))
+              .append('\n');
+        }
+        for (var entry : appliedHistory.entrySet()) {
+            Path p = entry.getKey();
+            for (AppliedStepRecord rec : entry.getValue()) {
+                sb.append("HIST|")
+                  .append(StageCheckpointManager.encodeString(p.toString())).append('|')
+                  .append(rec.stepNumber()).append('|')
+                  .append(rec.actionType().name()).append('|')
+                  .append(StageCheckpointManager.encodeString(rec.file())).append('|')
+                  .append(StageCheckpointManager.encodeString(rec.targetName())).append('|')
+                  .append(rec.startLine()).append('|')
+                  .append(rec.endLine()).append('|')
+                  .append(StageCheckpointManager.encodeString(
+                          StageCheckpointManager.encodeStringCollection(rec.generatedLines()))).append('|')
+                  .append(StageCheckpointManager.encodeString(
+                          StageCheckpointManager.encodeStringCollection(rec.replacedLines()))).append('|')
+                  .append(StageCheckpointManager.encodeString(rec.anchorLineText()))
+                  .append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    public void restoreTrackingState(String serialized) {
+        rolledBackAll = false;
+        originalSnapshots.clear();
+        appliedHistory.clear();
+        if (serialized == null || serialized.isBlank()) {
+            return;
+        }
+        for (String line : serialized.split("\\r?\\n")) {
+            if (line.isBlank()) continue;
+            String[] parts = line.split("\\|", -1);
+            if (parts.length == 6 && "SNAP".equals(parts[0])) {
+                Path p = Paths.get(StageCheckpointManager.decodeString(parts[1])).toAbsolutePath().normalize();
+                boolean existed = Boolean.parseBoolean(parts[2]);
+                boolean hasBom = Boolean.parseBoolean(parts[3]);
+                String lineSep = StageCheckpointManager.decodeString(parts[4]);
+                List<String> lines = StageCheckpointManager.decodeStringList(
+                        StageCheckpointManager.decodeString(parts[5]));
+                originalSnapshots.put(p, new OriginalSnapshot(existed, List.copyOf(lines), new FileFormat(hasBom, lineSep)));
+                appliedHistory.computeIfAbsent(p, k -> new ArrayList<>());
+            } else if (parts.length == 11 && "HIST".equals(parts[0])) {
+                Path p = Paths.get(StageCheckpointManager.decodeString(parts[1])).toAbsolutePath().normalize();
+                int stepNumber = Integer.parseInt(parts[2]);
+                ActionType actionType = ActionType.valueOf(parts[3]);
+                String file = StageCheckpointManager.decodeString(parts[4]);
+                String targetName = StageCheckpointManager.decodeString(parts[5]);
+                int startLine = Integer.parseInt(parts[6]);
+                int endLine = Integer.parseInt(parts[7]);
+                List<String> genLines = StageCheckpointManager.decodeStringList(
+                        StageCheckpointManager.decodeString(parts[8]));
+                List<String> repLines = StageCheckpointManager.decodeStringList(
+                        StageCheckpointManager.decodeString(parts[9]));
+                String anchorLineText = StageCheckpointManager.decodeString(parts[10]);
+                appliedHistory.computeIfAbsent(p, k -> new ArrayList<>()).add(new AppliedStepRecord(
+                        stepNumber, actionType, file, targetName, startLine, endLine,
+                        List.copyOf(genLines), List.copyOf(repLines), anchorLineText));
+            }
         }
     }
 
@@ -376,6 +458,7 @@ public class DiffAndPatchManager {
             originalSnapshots.remove(normalized);
             appliedHistory.remove(normalized);
         }
+        rolledBackAll = true;
         deleteEmptyDiffDirs(touchedDiffDirs);
         System.out.println("Rollback complete: Restored each modified file to its exact pre-Execute state in one action.");
     }
@@ -1177,9 +1260,9 @@ public class DiffAndPatchManager {
 
         Map<String, Pattern> symbolPatterns = new LinkedHashMap<>();
         for (String sym : symbolNames) {
-            String bare = extractBareIdentifier(sym);
+            String bare = Utils.extractBareIdentifier(sym);
             if (bare.length() >= 3 && bare.matches("[A-Za-z_][A-Za-z0-9_]*")) {
-                symbolPatterns.putIfAbsent(bare, Pattern.compile("(?<![A-Za-z0-9_])" + Pattern.quote(bare) + "(?![A-Za-z0-9_])"));
+                symbolPatterns.putIfAbsent(bare, Utils.wholeIdentifierPattern(bare, false));
             }
         }
         if (symbolPatterns.isEmpty()) return usages;
@@ -1205,7 +1288,7 @@ public class DiffAndPatchManager {
             Map<String, List<String>> usages) {
         for (CsStructuralParser.ParsedFunction fn : cls.functions()) {
             String maskedBody = CsStructuralParser.maskCommentsAndStrings(fn.rawBody());
-            String bareFn = extractBareIdentifier(fn.name());
+            String bareFn = Utils.extractBareIdentifier(fn.name());
             String entry = String.format("%s :: %s [Lines %d-%d]", fileName, bareFn, fn.startLine(), fn.endLine());
             for (var symEntry : symbolPatterns.entrySet()) {
                 if (symEntry.getValue().matcher(maskedBody).find()) {
@@ -1589,7 +1672,7 @@ public class DiffAndPatchManager {
         }
         try {
             CsStructuralParser.ParsedFile parsed = CsStructuralParser.parse(csFile);
-            String cleanTarget = extractBareIdentifier(symbolName);
+            String cleanTarget = Utils.extractBareIdentifier(symbolName);
             String typeUpper = itemType == null ? "" : itemType.trim().toUpperCase(Locale.ROOT);
             String hint = contextHint == null ? "" : contextHint;
 
@@ -1627,7 +1710,7 @@ public class DiffAndPatchManager {
 
         if (preferVar || !preferFunc) {
             for (CsStructuralParser.ParsedVariable v : cls.variables()) {
-                String bareVar = extractBareIdentifier(v.name());
+                String bareVar = Utils.extractBareIdentifier(v.name());
                 if (v.name().equalsIgnoreCase(rawTarget) || bareVar.equalsIgnoreCase(cleanTarget)) {
                     return Optional.of(new LiveLineSpan(v.line(), v.line()));
                 }
@@ -1678,7 +1761,7 @@ public class DiffAndPatchManager {
         List<CsStructuralParser.ParsedFunction> bareMatches = new ArrayList<>();
 
         for (CsStructuralParser.ParsedFunction fn : functions) {
-            String bareFn = extractBareIdentifier(fn.name());
+            String bareFn = Utils.extractBareIdentifier(fn.name());
             String fullSig = fn.name() + "(" + fn.params() + ")";
             String bareSig = bareFn + "(" + fn.params() + ")";
 
@@ -1734,7 +1817,7 @@ public class DiffAndPatchManager {
 
         for (CsStructuralParser.ParsedFunction fn : candidates) {
             int score = 0;
-            String bareSig = normalizeSignature(extractBareIdentifier(fn.name()) + "(" + fn.params() + ")").toLowerCase(Locale.ROOT);
+            String bareSig = normalizeSignature(Utils.extractBareIdentifier(fn.name()) + "(" + fn.params() + ")").toLowerCase(Locale.ROOT);
             if (!fn.params().isBlank() && normHint.contains(bareSig)) {
                 score += 50;
             }
@@ -1743,8 +1826,7 @@ public class DiffAndPatchManager {
                 score += 25;
             }
             for (String token : extractParamTokens(fn.params())) {
-                if (token.length() >= 2
-                        && Pattern.compile("(?i)(?<![A-Za-z0-9_])" + Pattern.quote(token) + "(?![A-Za-z0-9_])").matcher(hint).find()) {
+                if (token.length() >= 2 && Utils.containsWholeIdentifier(hint, token, true)) {
                     score += 3;
                 }
             }
@@ -1795,24 +1877,6 @@ public class DiffAndPatchManager {
         return tokens;
     }
 
-    private static String extractBareIdentifier(String raw) {
-        if (raw == null) return "";
-        String s = raw.trim();
-        int paren = s.indexOf('(');
-        if (paren != -1) s = s.substring(0, paren).trim();
-        int eq = s.indexOf('=');
-        if (eq != -1) s = s.substring(0, eq).trim();
-        int brace = s.indexOf('{');
-        if (brace != -1) s = s.substring(0, brace).trim();
-        int comma = s.indexOf(',');
-        if (comma != -1) s = s.substring(0, comma).trim();
-        int lastSpace = s.lastIndexOf(' ');
-        if (lastSpace != -1) s = s.substring(lastSpace + 1).trim();
-        int lastDot = s.lastIndexOf('.');
-        if (lastDot != -1) s = s.substring(lastDot + 1).trim();
-        return s;
-    }
-
     public static String refreshManifestLinesLive(Path workspaceDir, String manifest, String editedFileName) {
         if (manifest == null || manifest.isBlank() || editedFileName == null || editedFileName.isBlank()) {
             return manifest;
@@ -1821,7 +1885,7 @@ public class DiffAndPatchManager {
         if (!Files.exists(csFile)) {
             return manifest;
         }
-        String editedKey = normalizeFileKey(editedFileName);
+        String editedKey = Utils.normalizeFileKey(editedFileName);
         Pattern fullEntryPat = Pattern.compile(
                 "(?i)FILE:\\s*([^|]+)\\|\\s*TYPE:\\s*([^|]+)\\|\\s*NAME:\\s*([^|]+)\\|\\s*(LINES:\\s*)(\\d+)(?:-(\\d+))?");
 
@@ -1830,7 +1894,7 @@ public class DiffAndPatchManager {
         for (int i = 0; i < lines.length; i++) {
             String line = lines[i];
             Matcher m = fullEntryPat.matcher(line);
-            if (m.find() && normalizeFileKey(m.group(1)).equals(editedKey)) {
+            if (m.find() && Utils.normalizeFileKey(m.group(1)).equals(editedKey)) {
                 String type = m.group(2).trim();
                 String name = m.group(3).trim();
                 Optional<LiveLineSpan> live = resolveLiveSymbolSpan(csFile, type, name);
@@ -1852,17 +1916,6 @@ public class DiffAndPatchManager {
     );
     private static final Pattern MANIFEST_FILE_PATTERN = Pattern.compile("(?i)FILE:\\s*([^|]+)");
     private static final Pattern MANIFEST_LINES_PATTERN = Pattern.compile("(?i)(LINES:\\s*)(\\d+)(?:-(\\d+))?");
-
-    private static String normalizeFileKey(String pathOrName) {
-        if (pathOrName == null) return "";
-        String cleaned = pathOrName.trim().replace('\\', '/');
-        while (cleaned.startsWith("./")) {
-            cleaned = cleaned.substring(2);
-        }
-        int slash = cleaned.lastIndexOf('/');
-        String base = (slash >= 0) ? cleaned.substring(slash + 1) : cleaned;
-        return base.toLowerCase(Locale.ROOT);
-    }
 
     private static int shiftPoint(int line, ActionType completedAction, int anchorLine, int delta) {
         if (completedAction == ActionType.INSERT_BEFORE || completedAction == ActionType.CREATE_FILE) {
@@ -1890,10 +1943,10 @@ public class DiffAndPatchManager {
             List<PlanStep> remainingSteps) {
         if (delta == 0) return;
 
-        String editedKey = normalizeFileKey(fileName);
+        String editedKey = Utils.normalizeFileKey(fileName);
 
         for (PlanStep step : remainingSteps) {
-            boolean sameFile = normalizeFileKey(step.file).equals(editedKey);
+            boolean sameFile = Utils.normalizeFileKey(step.file).equals(editedKey);
 
             if (sameFile) {
                 boolean shiftStart;
@@ -1962,7 +2015,7 @@ public class DiffAndPatchManager {
         while (lm.find()) {
             String prefixBefore = updated.substring(Math.max(0, lm.start() - 40), lm.start());
             Matcher otherFileCheck = Pattern.compile("([A-Za-z_][A-Za-z0-9_.-]*\\.cs)\\s*$").matcher(prefixBefore);
-            if (otherFileCheck.find() && !normalizeFileKey(otherFileCheck.group(1)).equals(normalizeFileKey(editedFileName))) {
+            if (otherFileCheck.find() && !Utils.normalizeFileKey(otherFileCheck.group(1)).equals(Utils.normalizeFileKey(editedFileName))) {
                 lm.appendReplacement(out, Matcher.quoteReplacement(lm.group(0)));
                 continue;
             }
@@ -1990,14 +2043,14 @@ public class DiffAndPatchManager {
         if (manifest == null || manifest.isBlank() || delta == 0) {
             return manifest;
         }
-        String editedKey = normalizeFileKey(editedFileName);
+        String editedKey = Utils.normalizeFileKey(editedFileName);
         String[] lines = manifest.split("\\r?\\n", -1);
         StringBuilder rebuilt = new StringBuilder();
 
         for (int i = 0; i < lines.length; i++) {
             String line = lines[i];
             Matcher fileMatch = MANIFEST_FILE_PATTERN.matcher(line);
-            if (fileMatch.find() && normalizeFileKey(fileMatch.group(1)).equals(editedKey)) {
+            if (fileMatch.find() && Utils.normalizeFileKey(fileMatch.group(1)).equals(editedKey)) {
                 Matcher lineMatch = MANIFEST_LINES_PATTERN.matcher(line);
                 if (lineMatch.find()) {
                     int s = Integer.parseInt(lineMatch.group(2));

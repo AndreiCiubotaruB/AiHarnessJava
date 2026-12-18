@@ -12,8 +12,10 @@ public class AgentWorkflowEngine {
     private final Path workspaceDir;
     private final LlamaClient llamaClient;
     private final SummarizerEngine summarizer;
+
     private final DiffAndPatchManager diffManager;
     private final InteractionController interaction;
+    private final StageCheckpointManager checkpointManager;
 
     public AgentWorkflowEngine(Path workspaceDir, LlamaClient llamaClient, Scanner scanner) {
         this.workspaceDir = workspaceDir;
@@ -21,6 +23,7 @@ public class AgentWorkflowEngine {
         this.summarizer = new SummarizerEngine(llamaClient);
         this.diffManager = new DiffAndPatchManager();
         this.interaction = new InteractionController(scanner);
+        this.checkpointManager = new StageCheckpointManager(workspaceDir.resolve(STATE_DIR));
     }
 
     public Path getLimitsPath() {
@@ -60,6 +63,10 @@ public class AgentWorkflowEngine {
         return available;
     }
 
+    public Optional<StageCheckpointManager.CheckpointData> detectInterruptedCurrentStage() {
+        return checkpointManager.loadCurrent();
+    }
+
     public String getStageDisplayName(int stageNumber) {
         return switch (stageNumber) {
             case 1 -> "Initial Stage";
@@ -81,17 +88,39 @@ public class AgentWorkflowEngine {
     }
 
     public void resumeWorkflow(int startStage, WorkflowLimits limits) throws IOException {
+        checkpointManager.clearActiveStage();
         clearSavedStagesAfter(startStage);
         limits.save(getLimitsPath());
         applyLimits(limits);
-        System.out.printf("Resuming from Stage %d (%s) using saved received context and saved limits...%n",
+        System.out.printf("Resuming from start of Stage %d (%s) using saved received context and saved limits...%n",
                 startStage, getStageDisplayName(startStage));
+        executeFromStage(startStage, limits);
+    }
+
+    public void resumeFromCurrent(WorkflowLimits limits) throws IOException {
+        Optional<StageCheckpointManager.CheckpointData> opt = checkpointManager.loadCurrent();
+        if (opt.isEmpty()) {
+            throw new IllegalStateException("No interrupted stage_current.txt checkpoint found to resume.");
+        }
+        StageCheckpointManager.CheckpointData data = opt.get();
+        int startStage = data.stageNumber();
+        clearSavedStagesAfter(startStage);
+        limits.save(getLimitsPath());
+        applyLimits(limits);
+
+        checkpointManager.setPendingResume(data);
+        checkpointManager.updateLiveSnapshot(data.stageNumber(), data.stageName(), data.spotSummary(), data.state());
+
+        System.out.printf("Resuming interrupted Stage %d (%s) from exact saved spot: %s%n",
+                startStage, getStageDisplayName(startStage),
+                data.spotSummary().isBlank() ? "(saved state)" : data.spotSummary());
         executeFromStage(startStage, limits);
     }
 
     private void applyLimits(WorkflowLimits limits) {
         llamaClient.setMaxTokens(limits.getMaxTokens());
         llamaClient.setMaxReasoningChunksNoOutput(limits.getMaxReasoningChunks());
+        llamaClient.setMaxContextSplitDepth(limits.getMaxContextSplitDepth());
         summarizer.setMaxCharsForLlmSlice(limits.getMaxSummarizerSliceChars());
     }
 
@@ -105,15 +134,27 @@ public class AgentWorkflowEngine {
         PlanStage planStage = new PlanStage(workspaceDir, llamaClient, thinkLoop, diffManager, interaction, limits, activeTrackedFiles, limitsPath);
         ExecuteAndVerifyStage executeAndVerifyStage = new ExecuteAndVerifyStage(workspaceDir, llamaClient, thinkLoop, diffManager, interaction, limits, activeTrackedFiles, limitsPath);
 
+        initialStage.setCheckpointManager(checkpointManager);
+        prepareStage.setCheckpointManager(checkpointManager);
+        planStage.setCheckpointManager(checkpointManager);
+        executeAndVerifyStage.setCheckpointManager(checkpointManager);
+
         String approvedUnderstanding = null;
         String relevantItemsManifest = null;
         PlanStage.SharedContract approvedContract = null;
 
         Thread forcedExitHook = new Thread(() -> {
             llamaClient.cancelActiveTask();
+            boolean savedCurrent = checkpointManager.saveCurrentOnInterrupt("Forced exit / interrupted");
+            if (savedCurrent) {
+                System.err.println("\n[FORCED EXIT DETECTED] Saved interrupted state to HarnessState/"
+                        + StageCheckpointManager.CURRENT_FILE_NAME + ". Re-run the harness and select 'c' to resume from this exact spot.");
+            }
             if (!activeTrackedFiles.isEmpty() && hasActiveDiffs(activeTrackedFiles)) {
-                InteractionController.ping();
-                System.err.println("\n[FORCED EXIT DETECTED] Unreverted changes remain in Diffs/. Re-run the harness to trigger the revert flow.");
+                InteractionController.pingOnce("Forced exit detected: interrupted state saved.");
+                System.err.println("[FORCED EXIT DETECTED] Unfinalized diffs remain in Diffs/ (preserved for resume, or revert on next run).");
+            } else if (savedCurrent) {
+                InteractionController.pingOnce("Forced exit detected: interrupted state saved.");
             }
         });
         Runtime.getRuntime().addShutdownHook(forcedExitHook);
@@ -126,9 +167,8 @@ public class AgentWorkflowEngine {
 
                 Map<String, String> stage1Out = new LinkedHashMap<>();
                 stage1Out.put("APPROVED_UNDERSTANDING", approvedUnderstanding);
-                String formatted1 = formatKeyValueSections(stage1Out);
-                saveStagePassed(1, formatted1);
-                saveStageReceived(2, formatted1);
+                saveStageReceived(2, formatKeyValueSections(stage1Out));
+                checkpointManager.clearActiveStage();
             }
 
             if (startStage <= 2) {
@@ -142,9 +182,8 @@ public class AgentWorkflowEngine {
                 Map<String, String> stage2Out = new LinkedHashMap<>();
                 stage2Out.put("APPROVED_UNDERSTANDING", approvedUnderstanding);
                 stage2Out.put("RELEVANT_ITEMS", relevantItemsManifest);
-                String formatted2 = formatKeyValueSections(stage2Out);
-                saveStagePassed(2, formatted2);
-                saveStageReceived(3, formatted2);
+                saveStageReceived(3, formatKeyValueSections(stage2Out));
+                checkpointManager.clearActiveStage();
             }
 
             if (startStage <= 3) {
@@ -162,9 +201,8 @@ public class AgentWorkflowEngine {
                 stage3Out.put("EXACT_NAMES", approvedContract.exactNames());
                 stage3Out.put("CONTRACT_SUMMARY", approvedContract.summary());
                 stage3Out.put("TASKS", PlanStage.formatTasksForStorage(approvedContract.tasks()));
-                String formatted3 = formatKeyValueSections(stage3Out);
-                saveStagePassed(3, formatted3);
-                saveStageReceived(4, formatted3);
+                saveStageReceived(4, formatKeyValueSections(stage3Out));
+                checkpointManager.clearActiveStage();
             }
 
             if (startStage <= 4) {
@@ -185,19 +223,34 @@ public class AgentWorkflowEngine {
                 if (outcome.finalized()) {
                     regenerateSummariesForFiles(outcome.modifiedFiles());
                     diffManager.cleanupDiffs(outcome.modifiedFiles());
-                    Map<String, String> stage4Out = new LinkedHashMap<>();
-                    stage4Out.put("VERDICT", "PASSED");
-                    stage4Out.put("SUMMARY", outcome.bulletSummary());
-                    stage4Out.put("COMBINED_DIFFS", outcome.combinedDiffs());
-                    saveStagePassed(4, formatKeyValueSections(stage4Out));
+                    checkpointManager.clearActiveStage();
                     activeTrackedFiles.clear();
                     interaction.notifyWorkflowEnded("Workflow finalized. Changes kept, temporary diffs cleaned, and summaries updated.");
+                } else if (diffManager.wasRolledBack()) {
+                    checkpointManager.clearActiveStage();
+                } else {
+                    if (checkpointManager.saveCurrentOnInterrupt("Exited Stage 4 keeping current changes")) {
+                        System.out.println("Saved current Stage 4 state to HarnessState/"
+                                + StageCheckpointManager.CURRENT_FILE_NAME + " so you can resume from this exact spot.");
+                    }
                 }
             }
         } catch (AbstractWorkflowStage.StageAbortException sae) {
+            if (diffManager.wasRolledBack()) {
+                checkpointManager.clearActiveStage();
+            } else {
+                String reason = (sae.getCause() != null && sae.getCause().getMessage() != null && !sae.getCause().getMessage().isBlank())
+                        ? sae.getCause().getMessage()
+                        : sae.getMessage();
+                if (checkpointManager.saveCurrentOnInterrupt(reason)) {
+                    System.out.println("Saved interrupted stage state to HarnessState/"
+                            + StageCheckpointManager.CURRENT_FILE_NAME + " for exact-spot resume.");
+                }
+            }
             return;
         } catch (Throwable t) {
             Set<Path> trackedFiles = new LinkedHashSet<>(activeTrackedFiles);
+            boolean reverted = false;
             if (!trackedFiles.isEmpty() && hasActiveDiffs(trackedFiles)) {
                 String errMsg = (t.getMessage() != null && !t.getMessage().isBlank())
                         ? t.getMessage()
@@ -205,10 +258,22 @@ public class AgentWorkflowEngine {
                 boolean shouldRevert = interaction.awaitConfirmRevertGate("Workflow stopped due to error: " + errMsg);
                 if (shouldRevert) {
                     diffManager.rollback(trackedFiles);
+                    reverted = true;
                 } else {
                     System.out.println("User chose not to revert. Current file changes retained.");
                 }
                 activeTrackedFiles.clear();
+            }
+            if (reverted || diffManager.wasRolledBack()) {
+                checkpointManager.clearActiveStage();
+            } else {
+                String reason = (t.getMessage() != null && !t.getMessage().isBlank())
+                        ? t.getMessage()
+                        : t.getClass().getSimpleName();
+                if (checkpointManager.saveCurrentOnInterrupt(reason)) {
+                    System.out.println("Saved interrupted stage state to HarnessState/"
+                            + StageCheckpointManager.CURRENT_FILE_NAME + " for exact-spot resume.");
+                }
             }
             interaction.notifyWorkflowEnded("Workflow ended due to error.");
             if (t instanceof IOException ioe) throw ioe;
@@ -245,35 +310,25 @@ public class AgentWorkflowEngine {
         return workspaceDir.resolve(STATE_DIR).resolve("stage_" + stage + "_received.txt");
     }
 
-    private Path getStagePassedPath(int stage) {
-        return workspaceDir.resolve(STATE_DIR).resolve("stage_" + stage + "_passed.txt");
-    }
-
     private void saveStageReceived(int stage, String content) throws IOException {
         Path p = getStageReceivedPath(stage);
         Files.createDirectories(p.getParent());
         Files.writeString(p, content, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
     }
 
-    private void saveStagePassed(int stage, String content) throws IOException {
-        Path p = getStagePassedPath(stage);
-        Files.createDirectories(p.getParent());
-        Files.writeString(p, content, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
-    }
-
     private void clearAllSavedStages() throws IOException {
         Files.deleteIfExists(getLimitsPath());
+        checkpointManager.clearActiveStage();
         for (int s = 0; s <= 5; s++) {
             Files.deleteIfExists(getStageReceivedPath(s));
-            Files.deleteIfExists(getStagePassedPath(s));
+            Files.deleteIfExists(workspaceDir.resolve(STATE_DIR).resolve("stage_" + s + "_passed.txt"));
         }
     }
 
     private void clearSavedStagesAfter(int stage) throws IOException {
-        Files.deleteIfExists(getStagePassedPath(stage));
         for (int s = stage + 1; s <= 5; s++) {
             Files.deleteIfExists(getStageReceivedPath(s));
-            Files.deleteIfExists(getStagePassedPath(s));
+            Files.deleteIfExists(workspaceDir.resolve(STATE_DIR).resolve("stage_" + s + "_passed.txt"));
         }
     }
 

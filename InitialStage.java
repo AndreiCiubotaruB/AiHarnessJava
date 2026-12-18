@@ -1,12 +1,15 @@
 import java.io.IOException;
 import java.nio.file.Path;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
+import java.util.*;
 
 public class InitialStage extends AbstractWorkflowStage<String, String> {
 
     private int initialSplitDepth = 0;
+    private StageCheckpointManager checkpointManager;
+
+    public void setCheckpointManager(StageCheckpointManager checkpointManager) {
+        this.checkpointManager = checkpointManager;
+    }
 
     public InitialStage(
             Path workspaceDir,
@@ -35,23 +38,54 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
     @Override
     protected String runStageLogic(String rawInitialPrompt) throws IOException {
         String latestUnderstanding = rawInitialPrompt.trim();
+        String retryBaselineUnderstanding = latestUnderstanding;
         String latestGuidance = "";
         int iteration = 1;
+        boolean atGate = false;
+        String proposedUnderstanding = "";
+        String ambiguities = "";
+
+        if (checkpointManager != null) {
+            Optional<StageCheckpointManager.CheckpointData> resumed =
+                    checkpointManager.consumePendingResumeForStage(getStageNumber());
+            if (resumed.isPresent()) {
+                Map<String, String> st = resumed.get().state();
+                latestUnderstanding = st.getOrDefault("latestUnderstanding", latestUnderstanding);
+                retryBaselineUnderstanding = st.getOrDefault("retryBaselineUnderstanding", latestUnderstanding);
+                latestGuidance = st.getOrDefault("latestGuidance", "");
+                iteration = StageCheckpointManager.parseIntOrDefault(st.get("iteration"), 1);
+                initialSplitDepth = StageCheckpointManager.parseIntOrDefault(st.get("initialSplitDepth"), 0);
+                atGate = StageCheckpointManager.parseBoolOrDefault(st.get("atGate"), false);
+                proposedUnderstanding = st.getOrDefault("proposedUnderstanding", "");
+                ambiguities = st.getOrDefault("ambiguities", "");
+                System.out.printf("[Resume] Restored Stage 1 at Iteration %d (%s).%n",
+                        iteration, atGate ? "awaiting user approval" : "generating understanding");
+            }
+        }
 
         while (true) {
-            System.out.printf("%n--- STAGE 1: INITIAL UNDERSTANDING (Iteration %d) ---%n", iteration);
+            if (!atGate) {
+                System.out.printf("%n--- STAGE 1: INITIAL UNDERSTANDING (Iteration %d) ---%n", iteration);
+                publishCheckpoint("Generating understanding (Iteration " + iteration + ")",
+                        latestUnderstanding, retryBaselineUnderstanding, latestGuidance, iteration, false, "", "");
 
-            UnderstandingOutput result = generateUnderstandingWithRecovery(
-                    latestUnderstanding, latestGuidance, initialSplitDepth);
+                UnderstandingOutput result = generateUnderstandingWithRecovery(
+                        latestUnderstanding, latestGuidance, initialSplitDepth);
 
-            String proposedUnderstanding = result.understanding().isBlank()
-                    ? latestUnderstanding
-                    : result.understanding();
+                proposedUnderstanding = result.understanding().isBlank()
+                        ? latestUnderstanding
+                        : result.understanding();
+                ambiguities = result.ambiguities();
+                atGate = true;
+            }
+
+            publishCheckpoint("Awaiting user approval at Stage 1 Gate (Iteration " + iteration + ")",
+                    latestUnderstanding, retryBaselineUnderstanding, latestGuidance, iteration, true, proposedUnderstanding, ambiguities);
 
             InteractionController.InitialDecision decision = interaction.awaitInitialStageGate(
                     iteration,
                     latestUnderstanding,
-                    result.ambiguities(),
+                    ambiguities,
                     proposedUnderstanding
             );
 
@@ -60,15 +94,54 @@ public class InitialStage extends AbstractWorkflowStage<String, String> {
                     return proposedUnderstanding;
                 }
                 case RETRY -> {
+                    latestUnderstanding = retryBaselineUnderstanding;
                     iteration++;
+                    atGate = false;
+                    proposedUnderstanding = "";
+                    ambiguities = "";
+                    publishCheckpoint("Retrying understanding from baseline (Iteration " + iteration + ")",
+                            latestUnderstanding, retryBaselineUnderstanding, latestGuidance, iteration, false, "", "");
                 }
                 case GUIDANCE -> {
+                    // Preserve the pre-draft baseline on the first guidance turn so 'r' never regenerates from an unapproved draft;
+                    // on subsequent guidance turns, promote the prior understanding that already incorporated earlier guidance.
+                    if (!latestGuidance.isBlank()) {
+                        retryBaselineUnderstanding = proposedUnderstanding;
+                    }
                     latestUnderstanding = proposedUnderstanding;
                     latestGuidance = decision.guidanceText();
                     iteration++;
+                    atGate = false;
+                    proposedUnderstanding = "";
+                    ambiguities = "";
+                    publishCheckpoint("Applying user guidance (Iteration " + iteration + ")",
+                            latestUnderstanding, retryBaselineUnderstanding, latestGuidance, iteration, false, "", "");
                 }
             }
         }
+    }
+
+    private void publishCheckpoint(
+            String spotSummary,
+            String latestUnderstanding,
+            String retryBaselineUnderstanding,
+            String latestGuidance,
+            int iteration,
+            boolean atGate,
+            String proposedUnderstanding,
+            String ambiguities) {
+        if (checkpointManager == null) return;
+
+        Map<String, String> st = new LinkedHashMap<>();
+        st.put("latestUnderstanding", latestUnderstanding == null ? "" : latestUnderstanding);
+        st.put("retryBaselineUnderstanding", retryBaselineUnderstanding == null ? "" : retryBaselineUnderstanding);
+        st.put("latestGuidance", latestGuidance == null ? "" : latestGuidance);
+        st.put("iteration", String.valueOf(iteration));
+        st.put("initialSplitDepth", String.valueOf(initialSplitDepth));
+        st.put("atGate", String.valueOf(atGate));
+        st.put("proposedUnderstanding", proposedUnderstanding == null ? "" : proposedUnderstanding);
+        st.put("ambiguities", ambiguities == null ? "" : ambiguities);
+        checkpointManager.updateLiveSnapshot(getStageNumber(), getStageName(), spotSummary, st);
     }
 
     @Override

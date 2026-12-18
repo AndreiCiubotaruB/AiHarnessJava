@@ -12,7 +12,7 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
             String workingManifest,
             Set<Path> trackedFiles,
             Map<Integer, ExecutedStepRecord> executedByStep,
-            Set<Integer> userLockedSteps,
+            Set<Integer> allowedBacktrackSteps,
             String stepUserGuidance,
             StepFailureFeedback failureFeedback,
             boolean isFixPass,
@@ -48,7 +48,6 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
 
     private record ExtractedCodeResult(String code, String emptyCause) {}
 
-    private static final int CHUNK_SEARCH_MAX_TOKENS = 384;
     private static final Pattern LEAKED_LINE_NUM_PATTERN = Pattern.compile("^[ \\t]*(\\d+):([ \\t]?)(.*)$");
     private static final Pattern LINE_RANGE_SCAN_PATTERN = Pattern.compile(
             "(?i)(?:LINES?\\s*[:\\-]?\\s*)?(\\d+)(?:\\s*-\\s*(\\d+))?"
@@ -97,7 +96,7 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
                 input.workingManifest(),
                 input.trackedFiles(),
                 input.executedByStep(),
-                input.userLockedSteps(),
+                input.allowedBacktrackSteps(),
                 input.stepUserGuidance(),
                 input.failureFeedback(),
                 input.isFixPass(),
@@ -120,7 +119,7 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
             String workingManifest,
             Set<Path> trackedFiles,
             Map<Integer, ExecutedStepRecord> executedByStep,
-            Set<Integer> userLockedSteps,
+            Set<Integer> allowedBacktrackSteps,
             String stepUserGuidance,
             StepFailureFeedback failureFeedback,
             boolean isFixPass,
@@ -259,7 +258,7 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
             }
         }
 
-        String readOnlyRefContext = buildMultiItemReferenceContext(task, workingManifest, executedByStep);
+        String readOnlyRefContext = buildMultiItemReferenceContext(contract, task, workingManifest, executedByStep);
 
         String sysPrompt = """
             Implement ONLY the SINGLE TASK below in valid C# inside the specified FILE and TARGET using the exact live line numbers shown.
@@ -282,7 +281,7 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
             LINES: <start>-<end>
             STEP_SUMMARY: <1 concise sentence describing what this edit does>
             IMPLEMENTED_SIGNATURES: <comma-separated exact fields/controls/methods/calls added or modified, or NONE>
-            BACKTRACK_STEPS: <comma-separated earlier step integers if ACTION is REQUEST_BACKTRACK, else NONE>
+            BACKTRACK_STEPS: <comma-separated earlier applied step integers if ACTION is REQUEST_BACKTRACK, else NONE>
             BACKTRACK_REASON: <concrete reason if ACTION is REQUEST_BACKTRACK, else NONE>
             MODIFIED_CODE_START
             <exact C# code lines with NO line numbers and NO newly added comments>
@@ -368,21 +367,22 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
                     ? llamaClient.chatCompletionCode(sysPrompt, userPrompt.toString())
                     : llamaClient.chatCompletionNoThink(sysPrompt, userPrompt.toString());
 
-            String rawActionField = extractField(response, "ACTION:").toUpperCase(Locale.ROOT);
+            String normalizedMeta = stripMarkdownLabels(response);
+            String rawActionField = extractField(normalizedMeta, "ACTION:").toUpperCase(Locale.ROOT);
 
             if (rawActionField.contains("REQUEST_BACKTRACK")) {
                 Set<Integer> btTargets = filterValidBacktrackTargets(
-                        executedByStep, userLockedSteps, task.stepNumber(),
-                        parseIntSet(extractField(response, "BACKTRACK_STEPS:")));
-                String btReason = extractSectionBounded(response, "BACKTRACK_REASON:", List.of("MODIFIED_CODE_START"));
+                        allowedBacktrackSteps,
+                        Utils.parseIntSet(extractField(normalizedMeta, "BACKTRACK_STEPS:")));
+                String btReason = Utils.extractSectionBounded(normalizedMeta, "BACKTRACK_REASON:", List.of("MODIFIED_CODE_START"), true);
                 if (!btTargets.isEmpty()) {
                     return new ExecutedStepRecord(
                             task.stepNumber(), task.file(), task.targetName(),
                             "REQUEST_BACKTRACK", null, resolvedStart, resolvedEnd, resolvedStart, 0,
                             btReason, "NONE", "", "", false, true, btTargets, btReason);
                 }
-                localFeedback = "Backtrack Error: REQUEST_BACKTRACK named no valid unlocked earlier step (< "
-                        + task.stepNumber() + "). Implement Step " + task.stepNumber() + " directly against the current code.";
+                localFeedback = "Backtrack Error: REQUEST_BACKTRACK named no valid unlocked earlier applied step. Implement Step "
+                        + task.stepNumber() + " directly against the current code.";
                 System.out.printf("  [Step %d Local Guard] Attempt %d/%d failed: %s%n",
                         task.stepNumber(), attempt, maxRetries, localFeedback);
                 continue;
@@ -390,7 +390,7 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
 
             if (rawActionField.contains("NO_CHANGE_NEEDED")) {
                 if (!blockNoChangeNeeded) {
-                    String stepSummary = extractField(response, "STEP_SUMMARY:");
+                    String stepSummary = extractField(normalizedMeta, "STEP_SUMMARY:");
                     String reason = stepSummary.isBlank()
                             ? (blamedStepWasRolledBack ? "Previous faulty diff undone; no further edit required." : "Already satisfied on disk.")
                             : stepSummary;
@@ -423,10 +423,10 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
                 continue;
             }
 
-            DiffAndPatchManager.ActionType action = parseActionField(response, defaultAction);
-            int[] linesRange = parseLinesField(response, resolvedStart, resolvedEnd);
-            String stepSummary = extractField(response, "STEP_SUMMARY:");
-            String sigs = extractField(response, "IMPLEMENTED_SIGNATURES:");
+            DiffAndPatchManager.ActionType action = parseActionField(normalizedMeta, defaultAction);
+            int[] linesRange = parseLinesField(normalizedMeta, resolvedStart, resolvedEnd);
+            String stepSummary = extractField(normalizedMeta, "STEP_SUMMARY:");
+            String sigs = extractField(normalizedMeta, "IMPLEMENTED_SIGNATURES:");
             ExtractedCodeResult extracted = extractGeneratedCodeBlockDetailed(response);
             String code = stripLeakedLineNumberPrefixes(extracted.code(), totalFileLines);
 
@@ -627,28 +627,6 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
         return (action == null ? "NONE" : action.name()) + "|" + startLine + "-" + endLine + "|" + normalizeCodeForCompare(code);
     }
 
-    public static void addIdentifierCandidate(Set<String> out, String raw) {
-        if (raw == null || raw.isBlank()) return;
-        String s = raw.trim();
-        int paren = s.indexOf('(');
-        if (paren != -1) s = s.substring(0, paren).trim();
-        int eq = s.indexOf('=');
-        if (eq != -1) s = s.substring(0, eq).trim();
-        int lastSpace = s.lastIndexOf(' ');
-        if (lastSpace != -1) s = s.substring(lastSpace + 1).trim();
-        int lastDot = s.lastIndexOf('.');
-        if (lastDot != -1) s = s.substring(lastDot + 1).trim();
-        if (s.matches("[A-Za-z_][A-Za-z0-9_]*") && s.length() >= 3) {
-            out.add(s);
-        }
-    }
-
-    public static boolean containsWholeIdentifier(String text, String identifier) {
-        if (text == null || text.isBlank() || identifier == null || identifier.isBlank()) return false;
-        Pattern p = Pattern.compile("(?<![A-Za-z0-9_])" + Pattern.quote(identifier) + "(?![A-Za-z0-9_])");
-        return p.matcher(text).find();
-    }
-
     // =========================================================================
     // LOSSLESS OVERSIZED-TARGET SEARCH (DETERMINISTIC + CHUNKED NO-THINK SCAN)
     // =========================================================================
@@ -773,7 +751,7 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
             PlanStage.PlannedTask task) {
         Set<String> tokens = new LinkedHashSet<>();
         for (String dep : task.dependencies()) {
-            addIdentifierCandidate(tokens, dep);
+            Utils.addIdentifierCandidate(tokens, dep);
         }
         Matcher m = Pattern.compile("[A-Za-z_][A-Za-z0-9_]{3,}").matcher(task.goal() == null ? "" : task.goal());
         while (m.find()) {
@@ -790,7 +768,7 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
         for (int ln = startLine; ln <= endLine; ln++) {
             String line = allFileLines.get(ln - 1);
             for (String tok : tokens) {
-                if (containsWholeIdentifier(line, tok)) {
+                if (Utils.containsWholeIdentifier(line, tok)) {
                     matchedLines.add(ln);
                     break;
                 }
@@ -840,7 +818,7 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
                     + String.format("%n=== CODE CHUNK %d/%d (%s LINES %d-%d) ===%n%s",
                     i + 1, chunks.size(), task.file(), chunk.startLine(), chunk.endLine(), numberedChunk);
 
-            if (llamaClient.wouldExceedContextBudget(sysPrompt, userPrompt, CHUNK_SEARCH_MAX_TOKENS)) {
+            if (llamaClient.wouldExceedContextBudget(sysPrompt, userPrompt)) {
                 int spanLen = chunk.endLine() - chunk.startLine() + 1;
                 if (spanLen >= 20) {
                     int mid = chunk.startLine() + (spanLen / 2);
@@ -854,8 +832,7 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
             }
 
             try {
-                String raw = llamaClient.chatCompletionNoThink(
-                        sysPrompt, userPrompt, Math.min(CHUNK_SEARCH_MAX_TOKENS, limits.getMaxTokens()));
+                String raw = llamaClient.chatCompletionNoThink(sysPrompt, userPrompt);
                 found.addAll(parseChunkSearchSpans(raw, chunk.startLine(), chunk.endLine()));
             } catch (LlamaClient.ContextLimitExceededException cle) {
                 int spanLen = chunk.endLine() - chunk.startLine() + 1;
@@ -923,48 +900,16 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
     // =========================================================================
 
     private Set<Integer> filterValidBacktrackTargets(
-            Map<Integer, ExecutedStepRecord> executedByStep,
-            Set<Integer> userLockedSteps,
-            int currentStepNum,
+            Set<Integer> allowedBacktrackSteps,
             Set<Integer> rawTargets) {
-        TreeSet<Integer> valid = new TreeSet<>();
-        if (rawTargets == null) return valid;
+        Set<Integer> valid = new LinkedHashSet<>();
+        if (allowedBacktrackSteps == null || rawTargets == null) return valid;
         for (int s : rawTargets) {
-            if (s > 0 && s < currentStepNum
-                    && executedByStep.containsKey(s)
-                    && !userLockedSteps.contains(s)) {
+            if (allowedBacktrackSteps.contains(s)) {
                 valid.add(s);
             }
         }
         return valid;
-    }
-
-    private String extractSectionBounded(String text, String header, List<String> stopHeaders) {
-        String block = extractBlockAfter(text, header);
-        if (block.isBlank()) return "";
-        int cut = block.length();
-        for (String stop : stopHeaders) {
-            int idx = block.indexOf(stop);
-            if (idx != -1 && idx < cut) {
-                cut = idx;
-            }
-        }
-        String sliced = block.substring(0, cut).trim();
-        return sliced.equalsIgnoreCase("NONE") ? "" : sliced;
-    }
-
-    private Set<Integer> parseIntSet(String raw) {
-        Set<Integer> result = new LinkedHashSet<>();
-        if (raw == null || raw.isBlank() || raw.equalsIgnoreCase("NONE")) return result;
-        Matcher m = Pattern.compile("(\\d+)").matcher(raw);
-        while (m.find()) {
-            try {
-                int val = Integer.parseInt(m.group(1));
-                if (val > 0) result.add(val);
-            } catch (NumberFormatException ignored) {
-            }
-        }
-        return result;
     }
 
     private static String normalizeCodeForCompare(String code) {
@@ -1179,6 +1124,7 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
     }
 
     private String buildMultiItemReferenceContext(
+            PlanStage.SharedContract contract,
             PlanStage.PlannedTask task,
             String workingManifest,
             Map<Integer, ExecutedStepRecord> executedByStep) throws IOException {
@@ -1186,9 +1132,23 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
         StringBuilder sb = new StringBuilder();
         int budget = budgets.getMaxReferenceContextChars();
 
+        // Emit applied steps in chronological plan order (handles spliced EXTRA_TASKS with higher step IDs)
         StringBuilder earlierSb = new StringBuilder();
+        Set<Integer> emitted = new HashSet<>();
+        if (contract != null && contract.tasks() != null) {
+            for (PlanStage.PlannedTask pt : contract.tasks()) {
+                if (pt.stepNumber() == task.stepNumber()) break;
+                ExecutedStepRecord rec = executedByStep.get(pt.stepNumber());
+                if (rec == null) continue;
+                if ("NO_CHANGE_NEEDED".equals(rec.actionLabel()) || "REQUEST_BACKTRACK".equals(rec.actionLabel())) continue;
+                emitted.add(rec.stepNumber());
+                earlierSb.append(String.format("- Step %d [%s] %s :: %s (Lines %d-%d) | SIGNATURES: %s | %s%n",
+                        rec.stepNumber(), rec.actionLabel(), rec.file(), rec.targetName(),
+                        rec.startLine(), rec.endLine(), rec.implementedSignatures(), rec.summaryBullet()));
+            }
+        }
         for (ExecutedStepRecord rec : executedByStep.values()) {
-            if (rec.stepNumber() >= task.stepNumber()) continue;
+            if (rec.stepNumber() == task.stepNumber() || emitted.contains(rec.stepNumber())) continue;
             if ("NO_CHANGE_NEEDED".equals(rec.actionLabel()) || "REQUEST_BACKTRACK".equals(rec.actionLabel())) continue;
             earlierSb.append(String.format("- Step %d [%s] %s :: %s (Lines %d-%d) | SIGNATURES: %s | %s%n",
                     rec.stepNumber(), rec.actionLabel(), rec.file(), rec.targetName(),
@@ -1280,37 +1240,22 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
 
     private Optional<DiffAndPatchManager.LiveLineSpan> findManifestSpanForSymbol(
             String manifest, String fileName, String targetName) {
-        if (manifest == null || manifest.isBlank()) return Optional.empty();
-        String targetLower = targetName.toLowerCase(Locale.ROOT);
-        Pattern p = Pattern.compile("(?i)FILE:\\s*([^|]+)\\|\\s*TYPE:\\s*[^|]+\\|\\s*NAME:\\s*([^|]+)\\|\\s*LINES:\\s*(\\d+)(?:-(\\d+))?");
-        for (String line : manifest.split("\\r?\\n")) {
-            Matcher m = p.matcher(line.trim());
-            if (m.find() && ensureCsExtension(m.group(1).trim()).equalsIgnoreCase(fileName)) {
-                String name = m.group(2).trim().toLowerCase(Locale.ROOT);
-                if (name.equals(targetLower) || name.contains(targetLower) || targetLower.contains(name)) {
-                    int s = Integer.parseInt(m.group(3));
-                    int e = m.group(4) != null ? Integer.parseInt(m.group(4)) : s;
-                    return Optional.of(new DiffAndPatchManager.LiveLineSpan(Math.min(s, e), Math.max(s, e)));
-                }
-            }
+        Utils.ManifestEntry entry = Utils.findManifestEntryInFile(manifest, fileName, targetName);
+        if (entry == null) {
+            return Optional.empty();
         }
-        return Optional.empty();
+        return Optional.of(new DiffAndPatchManager.LiveLineSpan(entry.startLine(), entry.endLine()));
     }
 
     private String findManifestSummaryExcerpt(String manifest, String fileName, String targetName) {
-        if (manifest == null || manifest.isBlank()) return "";
-        String targetLower = targetName.toLowerCase(Locale.ROOT);
-        Pattern p = Pattern.compile("(?i)FILE:\\s*([^|]+)\\|\\s*TYPE:\\s*[^|]+\\|\\s*NAME:\\s*([^|]+)\\|.*SUMMARY_EXCERPT:\\s*(.+)");
-        for (String line : manifest.split("\\r?\\n")) {
-            Matcher m = p.matcher(line.trim());
-            if (m.find() && ensureCsExtension(m.group(1).trim()).equalsIgnoreCase(fileName)) {
-                String name = m.group(2).trim().toLowerCase(Locale.ROOT);
-                if (name.equals(targetLower) || name.contains(targetLower) || targetLower.contains(name)) {
-                    return m.group(3).trim();
-                }
-            }
+        Utils.ManifestEntry entry = Utils.findManifestEntryInFile(manifest, fileName, targetName);
+        if (entry == null) {
+            return "";
         }
-        return "";
+        if (!entry.summary().isEmpty() && !entry.extraInfo().isEmpty()) {
+            return entry.summary() + " [Extra: " + entry.extraInfo() + "]";
+        }
+        return !entry.summary().isEmpty() ? entry.summary() : entry.extraInfo();
     }
 
     private DiffAndPatchManager.ActionType parseActionField(String response, DiffAndPatchManager.ActionType fallback) {

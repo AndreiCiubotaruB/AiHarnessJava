@@ -8,8 +8,6 @@ import java.util.stream.Stream;
 public class SummarizerEngine {
 
     private static final String SUMMARY_DIR = "SummarizedCS";
-    private static final int DEFAULT_CHARS_PER_CHUNK = 10000;
-    private static final int DEFAULT_CHARS_FOR_LLM_SLICE = 12000;
 
     private static final Pattern FILE_HEADER_PATTERN = Pattern.compile("^=== FILE:\\s*([^\\s(]+)");
     private static final Pattern TOP_CLASS_HEADER_PATTERN = Pattern.compile("^\\[(CLASS|STRUCT|RECORD|INTERFACE)\\]\\s+(\\S+)\\s+\\[Lines\\s+(\\d+)-(\\d+)\\]");
@@ -29,6 +27,29 @@ public class SummarizerEngine {
 
     public interface LlamaSummarizer {
         String summarize(String signature, String prompt);
+
+        /**
+         * Extracts dense factual notes for one chunk/part of an oversized method or class
+         * (no-think) so the final merge pass has enough detail to synthesize a full summary.
+         */
+        default String summarizePart(String signature, String prompt) {
+            return summarize(signature, prompt);
+        }
+
+        /**
+         * Returns true when the prompt would exceed the user's configured LLM context budget.
+         */
+        default boolean wouldExceedSummaryBudget(String prompt) {
+            return false;
+        }
+
+        /**
+         * Fallback character budget derived from the user's configured LLM context size.
+         */
+        default int getSummarySliceCharBudget() {
+            return Integer.MAX_VALUE;
+        }
+
         void clearCache();
     }
 
@@ -43,7 +64,11 @@ public class SummarizerEngine {
     private int maxCharsForLlmSlice;
 
     public SummarizerEngine(LlamaSummarizer llm) {
-        this(llm, DEFAULT_CHARS_FOR_LLM_SLICE);
+        this(llm, llm.getSummarySliceCharBudget());
+    }
+
+    public SummarizerEngine(LlamaSummarizer llm, WorkflowLimits limits) {
+        this(llm, limits.getMaxSummaryChunkChars());
     }
 
     public SummarizerEngine(LlamaSummarizer llm, int maxCharsForLlmSlice) {
@@ -181,12 +206,14 @@ public class SummarizerEngine {
         String contentClean = CsStructuralParser.stripCommentsAndRegions(f.rawBody());
 
         if (contentClean.contains("=>") && !contentClean.endsWith("}")) {
-            String afterArrow = contentClean.substring(contentClean.indexOf("=>") + 2).trim();
-            if (afterArrow.endsWith(";")) afterArrow = afterArrow.substring(0, afterArrow.length() - 1).trim();
-            afterArrow = afterArrow.replaceAll("\\s+", " ");
-            if (afterArrow.length() < 150) {
-                System.out.printf("    -> [1-Line =>] %s [Lines %d-%d]: %s%n", sig, f.startLine(), f.endLine(), afterArrow);
-                return afterArrow;
+            String rawAfterArrow = contentClean.substring(contentClean.indexOf("=>") + 2).trim();
+            if (rawAfterArrow.endsWith(";")) {
+                rawAfterArrow = rawAfterArrow.substring(0, rawAfterArrow.length() - 1).trim();
+            }
+            if (!rawAfterArrow.contains("\n")) {
+                String singleLineExpr = rawAfterArrow.replaceAll("\\s+", " ");
+                System.out.printf("    -> [1-Line =>] %s [Lines %d-%d]: %s%n", sig, f.startLine(), f.endLine(), singleLineExpr);
+                return singleLineExpr;
             }
         }
 
@@ -214,25 +241,50 @@ public class SummarizerEngine {
             }
         }
 
-        String preview = contentClean;
-        boolean truncated = false;
-        if (preview.length() > maxCharsForLlmSlice) {
-            preview = cutBeforeLineBoundary(preview, maxCharsForLlmSlice) + "\n}";
-            truncated = true;
-        }
-
-        System.out.printf("    -> [LLM] Summarizing %s [Lines %d-%d] (%d chars sent)... ",
-                sig, f.startLine(), f.endLine(), preview.length());
-
-        String prompt = String.format(
+        String singlePrompt = String.format(
                 "Provide a 1-sentence summary of this C# block (%s).\n```csharp\n%s\n```",
-                sig, preview
+                sig, contentClean
         );
 
-        String summary = llm.summarize(sig, prompt);
-        if (truncated) summary += " | truncated";
-        System.out.println("Done: " + summary);
-        return summary;
+        boolean needsParts = contentClean.length() > maxCharsForLlmSlice
+                || llm.wouldExceedSummaryBudget(singlePrompt);
+
+        if (!needsParts) {
+            try {
+                System.out.printf("    -> [LLM] Summarizing %s [Lines %d-%d] (%d chars sent)... ",
+                        sig, f.startLine(), f.endLine(), contentClean.length());
+                String summary = normalizeSingleLineSummary(llm.summarize(sig, singlePrompt));
+                System.out.println("Done: " + summary);
+                return summary;
+            } catch (LlamaClient.ContextLimitExceededException ignored) {
+                System.out.println("Exceeded context budget; switching to multi-part summarization...");
+            }
+        }
+
+        int initialChunkLimit = Math.min(maxCharsForLlmSlice, Math.max(1, contentClean.length() / 2));
+        if (contentClean.length() > maxCharsForLlmSlice) {
+            initialChunkLimit = maxCharsForLlmSlice;
+        }
+        List<String> codeParts = splitCodeIntoChunks(contentClean, initialChunkLimit);
+        if (codeParts.size() < 2) {
+            codeParts = splitInHalfAtLineBoundary(contentClean);
+        }
+
+        System.out.printf("    -> [LLM Multi-Part] Summarizing %s [Lines %d-%d] (%d chars across %d part(s))...%n",
+                sig, f.startLine(), f.endLine(), contentClean.length(), codeParts.size());
+
+        List<String> partNotes = new ArrayList<>();
+        for (int i = 0; i < codeParts.size(); i++) {
+            collectPartNotesRecursive(
+                    sig, "method", codeParts.get(i),
+                    String.format("%d/%d", i + 1, codeParts.size()),
+                    partNotes);
+        }
+
+        String merged = mergePartNotesToFinalSummary(sig, "method", partNotes, false);
+        String flagged = normalizeSingleLineSummary(merged) + " | from parts (" + partNotes.size() + ")";
+        System.out.printf("    -> [LLM Multi-Part Done] %s: %s%n", sig, flagged);
+        return flagged;
     }
 
     private String generateClassSummary(CsStructuralParser.ParsedClass c, Map<String, String> funcSummaries) {
@@ -249,30 +301,262 @@ public class SummarizerEngine {
         }
 
         String overviewStr = overview.toString();
-        if (overviewStr.length() > maxCharsForLlmSlice) {
-            overviewStr = cutBeforeLineBoundary(overviewStr, maxCharsForLlmSlice) + "\n    // ... members truncated ...";
-        }
+        String typeLower = c.type().toLowerCase(Locale.ROOT);
+        String sig = c.type() + " " + c.name();
+        String classPseudoCode = typeLower + " " + c.name() + " {\n" + overviewStr + "}";
 
-        String classPseudoCode = c.type().toLowerCase(Locale.ROOT) + " " + c.name() + " {\n" + overviewStr + "}";
-        System.out.printf("    -> [LLM] Class Summary for %s [Lines %d-%d] (%d chars sent)... ",
-                c.name(), c.startLine(), c.endLine(), classPseudoCode.length());
-
-        String prompt = String.format(
+        String singlePrompt = String.format(
                 "Provide a maximum 2-sentence summary of the functionality and usage of this C# %s (%s) based on its members.\n```csharp\n%s\n```",
-                c.type().toLowerCase(Locale.ROOT), c.name(), classPseudoCode
+                typeLower, c.name(), classPseudoCode
         );
 
-        String summary = llm.summarize(c.type() + " " + c.name(), prompt);
-        System.out.println("Done: " + summary);
-        return summary;
+        boolean needsParts = classPseudoCode.length() > maxCharsForLlmSlice
+                || llm.wouldExceedSummaryBudget(singlePrompt);
+
+        if (!needsParts) {
+            try {
+                System.out.printf("    -> [LLM] Class Summary for %s [Lines %d-%d] (%d chars sent)... ",
+                        c.name(), c.startLine(), c.endLine(), classPseudoCode.length());
+                String summary = normalizeSingleLineSummary(llm.summarize(sig, singlePrompt));
+                System.out.println("Done: " + summary);
+                return summary;
+            } catch (LlamaClient.ContextLimitExceededException ignored) {
+                System.out.println("Exceeded context budget; switching to multi-part class summarization...");
+            }
+        }
+
+        int initialChunkLimit = overviewStr.length() > maxCharsForLlmSlice
+                ? maxCharsForLlmSlice
+                : Math.max(1, overviewStr.length() / 2);
+        List<String> memberParts = splitCodeIntoChunks(overviewStr, initialChunkLimit);
+        if (memberParts.size() < 2) {
+            memberParts = splitInHalfAtLineBoundary(overviewStr);
+        }
+
+        System.out.printf("    -> [LLM Multi-Part] Class Summary for %s [Lines %d-%d] (%d chars across %d part(s))...%n",
+                c.name(), c.startLine(), c.endLine(), overviewStr.length(), memberParts.size());
+
+        List<String> partNotes = new ArrayList<>();
+        for (int i = 0; i < memberParts.size(); i++) {
+            String wrappedPart = typeLower + " " + c.name() + " {\n" + memberParts.get(i) + "\n}";
+            collectPartNotesRecursive(
+                    sig, typeLower, wrappedPart,
+                    String.format("%d/%d", i + 1, memberParts.size()),
+                    partNotes);
+        }
+
+        String merged = mergePartNotesToFinalSummary(sig, typeLower, partNotes, true);
+        String flagged = normalizeSingleLineSummary(merged) + " | from parts (" + partNotes.size() + ")";
+        System.out.printf("    -> [LLM Multi-Part Done] %s: %s%n", c.name(), flagged);
+        return flagged;
     }
 
-    private static String cutBeforeLineBoundary(String text, int maxChars) {
-        if (text.length() <= maxChars) return text;
-        int lastNewline = text.lastIndexOf('\n', maxChars);
-        String candidate = (lastNewline > 0) ? text.substring(0, lastNewline) : text.substring(0, maxChars);
+    private void collectPartNotesRecursive(
+            String sig,
+            String kindLabel,
+            String chunkText,
+            String partLabel,
+            List<String> outNotes) {
+        if (chunkText == null || chunkText.isBlank()) {
+            return;
+        }
 
-        String[] lines = candidate.split("\\r?\\n");
+        String prompt = String.format(
+                "Extract concise factual notes for part %s of C# %s (%s). "
+                + "Include the specific actions, controls/fields initialized or modified, helper/event calls, and responsibilities in this part so they can be merged into one complete summary. "
+                + "Do not output code or thinking steps.\n```csharp\n%s\n```",
+                partLabel, kindLabel, sig, chunkText
+        );
+
+        boolean overBudget = llm.wouldExceedSummaryBudget(prompt);
+        if (!overBudget) {
+            try {
+                System.out.printf("       [Part %s] (%d chars)... ", partLabel, chunkText.length());
+                String note = llm.summarizePart(sig, prompt);
+                String cleaned = (note == null ? "" : note.trim());
+                System.out.println("OK");
+                if (!cleaned.isEmpty()) {
+                    outNotes.add(cleaned);
+                }
+                return;
+            } catch (LlamaClient.ContextLimitExceededException cle) {
+                System.out.println("Context limit hit; splitting part in half...");
+                overBudget = true;
+            }
+        }
+
+        List<String> halves = splitInHalfAtLineBoundary(chunkText);
+        if (halves.size() < 2) {
+            // Cannot split further cleanly; attempt single call
+            String note = llm.summarizePart(sig, prompt);
+            if (note != null && !note.isBlank()) {
+                outNotes.add(note.trim());
+            }
+            return;
+        }
+
+        collectPartNotesRecursive(sig, kindLabel, halves.get(0), partLabel + "a", outNotes);
+        collectPartNotesRecursive(sig, kindLabel, halves.get(1), partLabel + "b", outNotes);
+    }
+
+    private String mergePartNotesToFinalSummary(
+            String sig,
+            String kindLabel,
+            List<String> partNotes,
+            boolean allowTwoSentences) {
+        if (partNotes == null || partNotes.isEmpty()) {
+            return "Executes " + sig + " logic.";
+        }
+
+        List<String> currentLevel = new ArrayList<>(partNotes);
+        int round = 1;
+
+        while (true) {
+            String formatted = formatNumberedParts(currentLevel);
+            String sentenceRule = allowTwoSentences
+                    ? "a maximum 2-sentence unified summary"
+                    : "a single cohesive, complete summary sentence";
+            String mergePrompt = String.format(
+                    "Combine these factual part notes of C# %s (%s) into %s covering all major responsibilities, operations, and key elements across every part. "
+                    + "Describe the whole %s directly without referring to 'Part 1' or 'Part 2'. Do not output code or thinking steps.\n\n%s",
+                    kindLabel, sig, sentenceRule, kindLabel, formatted
+            );
+
+            boolean fits = formatted.length() <= maxCharsForLlmSlice && !llm.wouldExceedSummaryBudget(mergePrompt);
+            if (fits || currentLevel.size() == 1) {
+                try {
+                    return llm.summarize(sig, mergePrompt);
+                } catch (LlamaClient.ContextLimitExceededException cle) {
+                    if (currentLevel.size() < 2) {
+                        throw cle;
+                    }
+                    // Fall through to intermediate batch reduction
+                }
+            }
+
+            List<List<String>> batches = batchNotesForBudget(currentLevel, maxCharsForLlmSlice);
+            if (batches.size() <= 1 || batches.size() >= currentLevel.size()) {
+                int mid = currentLevel.size() / 2;
+                batches = List.of(currentLevel.subList(0, mid), currentLevel.subList(mid, currentLevel.size()));
+            }
+
+            System.out.printf("       [Merge Round %d] Reducing %d part notes across %d batch(es)...%n",
+                    round++, currentLevel.size(), batches.size());
+
+            List<String> nextLevel = new ArrayList<>(batches.size());
+            for (int b = 0; b < batches.size(); b++) {
+                String batchFormatted = formatNumberedParts(batches.get(b));
+                String batchPrompt = String.format(
+                        "Merge these factual part notes (group %d/%d) of C# %s (%s) into one concise factual summary preserving all distinct operations, controls/fields, and side effects. "
+                        + "Do not output code or thinking steps.\n\n%s",
+                        b + 1, batches.size(), kindLabel, sig, batchFormatted
+                );
+                String reduced = llm.summarizePart(sig, batchPrompt);
+                if (reduced != null && !reduced.isBlank()) {
+                    nextLevel.add(reduced.trim());
+                }
+            }
+
+            if (nextLevel.isEmpty()) {
+                return "Executes " + sig + " logic.";
+            }
+            currentLevel = nextLevel;
+        }
+    }
+
+    private static String formatNumberedParts(List<String> parts) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.size(); i++) {
+            sb.append("Part ").append(i + 1).append(": ").append(parts.get(i).trim()).append("\n");
+        }
+        return sb.toString().trim();
+    }
+
+    private static List<List<String>> batchNotesForBudget(List<String> notes, int maxChars) {
+        int limit = Math.max(1, maxChars);
+        List<List<String>> batches = new ArrayList<>();
+        List<String> current = new ArrayList<>();
+        int chars = 0;
+
+        for (String note : notes) {
+            int entryLen = note.length() + 12;
+            if (!current.isEmpty() && chars + entryLen > limit) {
+                batches.add(current);
+                current = new ArrayList<>();
+                chars = 0;
+            }
+            current.add(note);
+            chars += entryLen;
+        }
+        if (!current.isEmpty()) {
+            batches.add(current);
+        }
+        return batches;
+    }
+
+    private static String normalizeSingleLineSummary(String raw) {
+        if (raw == null) return "";
+        return raw.replaceAll("\\s+", " ").trim();
+    }
+
+    /**
+     * Losslessly splits source text into consecutive chunks of at most maxChars,
+     * preferring clean brace/statement line boundaries.
+     */
+    private static List<String> splitCodeIntoChunks(String text, int maxChars) {
+        int limit = Math.max(1, maxChars);
+        if (text == null || text.isEmpty()) {
+            return Collections.emptyList();
+        }
+        if (text.length() <= limit) {
+            return List.of(text);
+        }
+
+        List<String> chunks = new ArrayList<>();
+        int offset = 0;
+        int len = text.length();
+
+        while (offset < len) {
+            int remaining = len - offset;
+            if (remaining <= limit) {
+                String tail = text.substring(offset).trim();
+                if (!tail.isEmpty()) {
+                    chunks.add(tail);
+                }
+                break;
+            }
+
+            int cutLen = findCleanCutLength(text, offset, limit);
+            if (cutLen <= 0) {
+                cutLen = Math.min(limit, remaining);
+            }
+
+            String chunk = text.substring(offset, offset + cutLen).trim();
+            if (!chunk.isEmpty()) {
+                chunks.add(chunk);
+            }
+
+            offset += cutLen;
+            while (offset < len && (text.charAt(offset) == '\r' || text.charAt(offset) == '\n')) {
+                offset++;
+            }
+        }
+        return chunks;
+    }
+
+    private static int findCleanCutLength(String text, int offset, int maxChars) {
+        int endLimit = Math.min(text.length(), offset + maxChars);
+        if (endLimit >= text.length()) {
+            return text.length() - offset;
+        }
+
+        int lastNewline = text.lastIndexOf('\n', endLimit);
+        if (lastNewline <= offset) {
+            return endLimit - offset;
+        }
+
+        String candidate = text.substring(offset, lastNewline);
+        String[] lines = candidate.split("\\r?\\n", -1);
         int depth = 0;
         int lastCleanLine = -1;
         for (int i = 0; i < lines.length; i++) {
@@ -287,10 +571,45 @@ public class SummarizerEngine {
             }
         }
 
-        if (lastCleanLine > 0) {
-            return String.join("\n", Arrays.copyOfRange(lines, 0, lastCleanLine + 1));
+        // Prefer a clean statement/block ending when it covers at least half the candidate lines
+        if (lastCleanLine >= lines.length / 2 && lastCleanLine < lines.length - 1) {
+            int charCount = 0;
+            for (int i = 0; i <= lastCleanLine; i++) {
+                charCount += lines[i].length() + 1;
+            }
+            if (charCount > 0 && charCount <= maxChars) {
+                return charCount;
+            }
         }
-        return candidate;
+        return lastNewline - offset;
+    }
+
+    private static List<String> splitInHalfAtLineBoundary(String text) {
+        if (text == null || text.length() < 2) {
+            return List.of(text == null ? "" : text);
+        }
+        int mid = text.length() / 2;
+        int prevNl = text.lastIndexOf('\n', mid);
+        int nextNl = text.indexOf('\n', mid);
+
+        int splitIdx = -1;
+        if (prevNl > 0 && nextNl > 0) {
+            splitIdx = (mid - prevNl <= nextNl - mid) ? prevNl : nextNl;
+        } else if (prevNl > 0) {
+            splitIdx = prevNl;
+        } else if (nextNl > 0) {
+            splitIdx = nextNl;
+        }
+
+        if (splitIdx <= 0 || splitIdx >= text.length() - 1) {
+            splitIdx = mid;
+        }
+        String left = text.substring(0, splitIdx).trim();
+        String right = text.substring(splitIdx).trim();
+        if (left.isEmpty() || right.isEmpty()) {
+            return List.of(text);
+        }
+        return List.of(left, right);
     }
 
     public static ParsedSummaryFile parseSummaryFile(Path summaryFile) throws IOException {
@@ -338,7 +657,6 @@ public class SummarizerEngine {
 
                 while (i < lines.size()) {
                     String cur = lines.get(i);
-                    // Stop ONLY at another unindented top-level class/struct/interface or top-level enum
                     if (TOP_CLASS_HEADER_PATTERN.matcher(cur).find() || TOP_ENUM_HEADER_PATTERN.matcher(cur).find()) {
                         break;
                     }
@@ -346,8 +664,6 @@ public class SummarizerEngine {
                     fullBlock.append(cur).append("\n");
                     String trimmed = cur.trim();
 
-                    // Nested class/struct/record/interface inside this top-level class:
-                    // capture the entire nested block as one atomic member entry so it is never split mid-struct
                     Matcher nestedClsMatch = ANY_CLASS_HEADER_PATTERN.matcher(cur);
                     if (cur.startsWith(" ") && nestedClsMatch.find()) {
                         int baseIndent = cur.indexOf('[');
@@ -423,11 +739,6 @@ public class SummarizerEngine {
         return new ParsedSummaryFile(fileHeader, sourceFileName, topEnumBlocks, topEnumNames, classes);
     }
 
-    /**
-     * Packs ONLY the non-summary member elements (variables, functions, enums, nested types)
-     * of all flagged classes into chunks up to maxChars—omitting the already-evaluated SUMMARY:
-     * paragraph and batching multiple classes together instead of sending one class at a time.
-     */
     public static List<String> chunkFlaggedClassesMembersOnly(
             String fileHeader,
             List<ParsedSummaryClass> flaggedClasses,
@@ -442,7 +753,7 @@ public class SummarizerEngine {
             if (cls.memberEntries().isEmpty()) {
                 continue;
             }
-            
+
             String classTag = String.format("[%s] %s [Lines %d-%d]\n",
                     cls.type(), cls.name(), cls.startLine(), cls.endLine());
 
@@ -492,11 +803,6 @@ public class SummarizerEngine {
         return chunks;
     }
 
-    /**
-     * Chunks a single class's member list cleanly at member boundaries, repeating the file header
-     * and class summary on every chunk so context is never broken mid-member.
-     * If the entire class fits within maxChars, returns it as a single chunk.
-     */
     public static List<String> chunkClassMembersByBoundary(
             String fileHeader,
             ParsedSummaryClass cls,
@@ -526,14 +832,10 @@ public class SummarizerEngine {
         return chunks;
     }
 
-    public static List<String> chunkSummaryFile(Path summaryFile) throws IOException {
-        return chunkSummaryFile(summaryFile, DEFAULT_CHARS_PER_CHUNK);
+    public static List<String> chunkSummaryFile(Path summaryFile, WorkflowLimits limits) throws IOException {
+        return chunkSummaryFile(summaryFile, limits.getMaxSummaryChunkChars());
     }
 
-    /**
-     * Boundary-aware summary chunker: never splits mid-member or separates a class header
-     * from its SUMMARY. If the entire file fits within maxCharsPerChunk, returns it whole.
-     */
     public static List<String> chunkSummaryFile(Path summaryFile, int maxCharsPerChunk) throws IOException {
         int limit = Math.max(1, maxCharsPerChunk);
         String fullText = Files.readString(summaryFile).trim();

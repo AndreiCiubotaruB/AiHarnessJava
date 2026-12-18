@@ -12,6 +12,8 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
     private static final Integer OPTIONAL_REASONING_BUDGET = parseOptionalPositiveEnvInt("LLAMA_REASONING_BUDGET");
 
     private int maxReasoningChunksNoOutput = parseEnvInt("LLAMA_MAX_REASONING_CHUNKS", 3500);
+    private int maxContextSplitDepth = 4;
+    private volatile boolean lastCompletionFellBackToNoThink = false;
 
     public int getMaxReasoningChunksNoOutput() {
         return maxReasoningChunksNoOutput;
@@ -19,6 +21,18 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
 
     public void setMaxReasoningChunksNoOutput(int maxReasoningChunksNoOutput) {
         this.maxReasoningChunksNoOutput = Math.max(0, maxReasoningChunksNoOutput);
+    }
+
+    public int getMaxContextSplitDepth() {
+        return maxContextSplitDepth;
+    }
+
+    public void setMaxContextSplitDepth(int maxContextSplitDepth) {
+        this.maxContextSplitDepth = Math.max(1, maxContextSplitDepth);
+    }
+
+    public boolean didLastCompletionFallbackToNoThink() {
+        return lastCompletionFellBackToNoThink;
     }
 
     private static int parseEnvInt(String envName, int fallback) {
@@ -49,7 +63,6 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
     private static final long INITIAL_BACKOFF_MS = 1000;
     private static final int CONNECT_TIMEOUT_MS = 30_000;
     private static final int READ_TIMEOUT_MS = 15 * 60 * 1000;
-    private static final int MAX_INTERNAL_SUMMARY_SPLIT_DEPTH = 6;
 
     private final String serverUrl;
     private final String modelName;
@@ -122,7 +135,7 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
     }
 
     public boolean wouldExceedContextBudget(String systemPrompt, String userPrompt) {
-        int reserve = Math.min(2048, Math.max(512, getContextBudgetTokens() / 4));
+        int reserve = Math.min(this.maxTokens, Math.min(2048, Math.max(512, getContextBudgetTokens() / 8)));
         return wouldExceedContextBudget(systemPrompt, userPrompt, reserve);
     }
 
@@ -173,12 +186,34 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
     @Override
     public String summarize(String signature, String prompt) {
         String system = "You are a C# summarizer. Output a single short sentence explaining what the code does. Do not output code or thinking steps.";
-        String raw = chatCompletionInternal(system, prompt, Math.min(2048, this.maxTokens), 0.0, 0.0, 0.0, 1.01, false);
+        String raw = chatCompletionInternal(system, prompt, this.maxTokens, 0.0, 0.0, 0.0, 1.01, false, false);
         return cleanSummaryOutput(raw, signature);
     }
 
+    private static final String PART_SUMMARIZER_SYSTEM_PROMPT =
+            "You are a C# code analyzer summarizing one part of a larger method or class. "
+            + "Output concise, dense factual bullet points covering all key operations, controls, fields, method calls, and side effects in this part so they can be merged into a complete summary. "
+            + "Do not output code or thinking steps.";
+
+    @Override
+    public String summarizePart(String signature, String prompt) {
+        String raw = chatCompletionInternal(PART_SUMMARIZER_SYSTEM_PROMPT, prompt, this.maxTokens, 0.0, 0.0, 0.0, 1.01, false, false);
+        String cleaned = stripThinkBlocks(raw).trim();
+        return cleaned.isEmpty() ? cleanSummaryOutput(raw, signature) : cleaned;
+    }
+
+    @Override
+    public boolean wouldExceedSummaryBudget(String prompt) {
+        return wouldExceedContextBudget(PART_SUMMARIZER_SYSTEM_PROMPT, prompt);
+    }
+
+    @Override
+    public int getSummarySliceCharBudget() {
+        return Math.max(1, (int) Math.floor(getContextBudgetTokens() * 2.0));
+    }
+
     public String summarizeInternalContext(String label, String content) {
-        return summarizeInternalContext(label, content, MAX_INTERNAL_SUMMARY_SPLIT_DEPTH);
+        return summarizeInternalContext(label, content, this.maxContextSplitDepth);
     }
 
     public String summarizeInternalContext(String label, String content, int maxSplitDepth) {
@@ -198,7 +233,7 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
             """;
         String userPrompt = "=== " + label + " ===\n" + content;
         try {
-            String raw = chatCompletionInternal(system, userPrompt, Math.min(4096, maxTokens), 0.0, 0.0, 0.0, 1.00, false);
+            String raw = chatCompletionInternal(system, userPrompt, this.maxTokens, 0.0, 0.0, 0.0, 1.00, false, false);
             String cleaned = stripThinkBlocks(raw);
             return cleaned.isBlank() ? content : cleaned;
         } catch (ContextLimitExceededException cle) {
@@ -260,29 +295,29 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
     }
 
     public String chatCompletion(String systemPrompt, String userPrompt) {
-        String raw = chatCompletionInternal(systemPrompt, userPrompt, this.maxTokens, 0.1, 0.05, 0.05, 1.10, true);
+        String raw = chatCompletionInternal(systemPrompt, userPrompt, this.maxTokens, 0.1, 0.05, 0.05, 1.10, true, false);
         return stripThinkBlocks(raw);
     }
 
     public String chatCompletion(String systemPrompt, String userPrompt, int customMaxTokens) {
         int capped = Math.max(1, Math.min(customMaxTokens, this.maxTokens));
-        String raw = chatCompletionInternal(systemPrompt, userPrompt, capped, 0.1, 0.05, 0.05, 1.10, true);
+        String raw = chatCompletionInternal(systemPrompt, userPrompt, capped, 0.1, 0.05, 0.05, 1.10, true, false);
         return stripThinkBlocks(raw);
     }
 
     public String chatCompletionCode(String systemPrompt, String userPrompt) {
-        String raw = chatCompletionInternal(systemPrompt, userPrompt, this.maxTokens, 0.1, 0.0, 0.0, 1.00, true);
+        String raw = chatCompletionInternal(systemPrompt, userPrompt, this.maxTokens, 0.1, 0.0, 0.0, 1.00, true, false);
         return stripThinkBlocks(raw);
     }
 
     public String chatCompletionNoThink(String systemPrompt, String userPrompt) {
-        String raw = chatCompletionInternal(systemPrompt, userPrompt, this.maxTokens, 0.0, 0.0, 0.0, 1.00, false);
+        String raw = chatCompletionInternal(systemPrompt, userPrompt, this.maxTokens, 0.0, 0.0, 0.0, 1.00, false, false);
         return stripThinkBlocks(raw);
     }
 
     public String chatCompletionNoThink(String systemPrompt, String userPrompt, int customMaxTokens) {
         int capped = Math.max(1, Math.min(customMaxTokens, this.maxTokens));
-        String raw = chatCompletionInternal(systemPrompt, userPrompt, capped, 0.0, 0.0, 0.0, 1.00, false);
+        String raw = chatCompletionInternal(systemPrompt, userPrompt, capped, 0.0, 0.0, 0.0, 1.00, false, false);
         return stripThinkBlocks(raw);
     }
 
@@ -294,11 +329,13 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
             double frequencyPenalty,
             double presencePenalty,
             double repeatPenalty,
-            boolean enableThinking) {
+            boolean enableThinking,
+            boolean isFallbackRetry) {
         if (shuttingDown) {
             throw new UserCancelledException("JVM shutting down.");
         }
         cancelRequested = false;
+        this.lastCompletionFellBackToNoThink = isFallbackRetry;
 
         System.out.println("\n=== CONTEXT SENT TO LLM (enable_thinking=" + enableThinking + ", max_tokens=" + requestMaxTokens + ") ===");
         System.out.println("--- SYSTEM PROMPT ---");
@@ -364,7 +401,7 @@ public class LlamaClient implements SummarizerEngine.LlamaSummarizer {
                     System.err.printf("%n[LlamaClient] %s Retrying once with enable_thinking=false (no context split)...%n",
                             rre.getMessage());
                     return chatCompletionInternal(
-                            systemPrompt, userPrompt, requestMaxTokens, 0.0, frequencyPenalty, presencePenalty, repeatPenalty, false);
+                            systemPrompt, userPrompt, requestMaxTokens, 0.0, frequencyPenalty, presencePenalty, repeatPenalty, false, true);
                 }
                 throw rre;
             } catch (ContextLimitExceededException | UserCancelledException e) {

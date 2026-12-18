@@ -1,10 +1,45 @@
+import java.awt.AWTException;
+import java.awt.Color;
+import java.awt.Graphics2D;
+import java.awt.MenuItem;
+import java.awt.PopupMenu;
+import java.awt.SystemTray;
+import java.awt.Toolkit;
+import java.awt.TrayIcon;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
+import java.awt.image.BufferedImage;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Locale;
 import java.util.Scanner;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import javax.sound.sampled.AudioFormat;
+import javax.sound.sampled.AudioSystem;
+import javax.sound.sampled.SourceDataLine;
 
 public class InteractionController {
+
+    /**
+     * Seconds to wait between repeating attention alerts while waiting for user input.
+     * Set to 0 or negative to disable repeating (play once per prompt).
+     */
+    public static final int PING_REPEAT_INTERVAL_SECONDS = 15;
+
+    private static final String APP_NOTIFICATION_TITLE = "C# Coding Harness";
+    private static final Object AUDIO_LOCK = new Object();
+    private static final Object TRAY_LOCK = new Object();
+    private static final AtomicLong PING_GENERATION = new AtomicLong(0);
+    private static final AtomicReference<Thread> ACTIVE_PING_THREAD = new AtomicReference<>();
+    private static final AtomicReference<SourceDataLine> ACTIVE_LINE = new AtomicReference<>();
+    private static TrayIcon activeTrayIcon = null;
+
+    static {
+        // Ensure no stale icon lingers in the Windows system tray when the JVM exits
+        Runtime.getRuntime().addShutdownHook(new Thread(InteractionController::removeTrayIcon, "harness-tray-cleanup"));
+    }
 
     public enum InitialDecisionType {
         YES,
@@ -63,20 +98,260 @@ public class InteractionController {
 
     public record CascadeDecision(CascadeDecisionType type, String revisedGuidance) {}
 
+    public enum PlanRevisionDecisionType {
+        YES,
+        RETRY,
+        CANCEL,
+        REVISE_GUIDANCE
+    }
+
+    public record PlanRevisionDecision(PlanRevisionDecisionType type, String guidance) {}
+
     private final Scanner scanner;
 
     public InteractionController(Scanner scanner) {
         this.scanner = scanner;
     }
 
+    // =========================================================================
+    // ATTENTION ALERTS (CHIME + WINDOWS DESKTOP NOTIFICATION + REPEAT LOOP)
+    // =========================================================================
+
     public static void ping() {
-        try {
-            java.awt.Toolkit.getDefaultToolkit().beep();
-        } catch (Throwable ignored) {
+        ping("Action required — waiting for your input.", TrayIcon.MessageType.INFO);
+    }
+
+    public static void ping(String message) {
+        ping(message, TrayIcon.MessageType.INFO);
+    }
+
+    public static void ping(String message, TrayIcon.MessageType messageType) {
+        stopPing();
+        long gen = PING_GENERATION.incrementAndGet();
+        String notice = (message == null || message.isBlank()) ? "Action required." : message;
+        TrayIcon.MessageType level = (messageType == null) ? TrayIcon.MessageType.INFO : messageType;
+
+        Thread repeatThread = new Thread(() -> {
+            while (PING_GENERATION.get() == gen) {
+                emitTerminalAlert(notice);
+                showOrUpdateDesktopNotification(APP_NOTIFICATION_TITLE, notice, level);
+                playAttentionChime(gen);
+
+                if (PING_REPEAT_INTERVAL_SECONDS <= 0 || PING_GENERATION.get() != gen) {
+                    break;
+                }
+                try {
+                    Thread.sleep(PING_REPEAT_INTERVAL_SECONDS * 1000L);
+                } catch (InterruptedException ie) {
+                    break;
+                }
+            }
+        }, "harness-ping-loop");
+        repeatThread.setDaemon(true);
+        ACTIVE_PING_THREAD.set(repeatThread);
+        repeatThread.start();
+    }
+
+    /**
+     * One-shot alert for terminal/final notifications (workflow finished or fatal error)
+     * that should not repeat and should complete playback before the JVM exits.
+     */
+    public static void pingOnce(String message) {
+        pingOnce(message, TrayIcon.MessageType.INFO);
+    }
+
+    public static void pingOnce(String message, TrayIcon.MessageType messageType) {
+        stopPing();
+        long gen = PING_GENERATION.incrementAndGet();
+        String notice = (message == null || message.isBlank()) ? "Workflow notification." : message;
+        TrayIcon.MessageType level = (messageType == null) ? TrayIcon.MessageType.INFO : messageType;
+
+        emitTerminalAlert(notice);
+        showOrUpdateDesktopNotification(APP_NOTIFICATION_TITLE, notice, level);
+        playAttentionChime(gen);
+
+        Thread cleanup = new Thread(() -> {
+            try {
+                Thread.sleep(5000);
+            } catch (InterruptedException ignored) {
+            }
+            if (PING_GENERATION.get() == gen) {
+                removeTrayIcon();
+            }
+        }, "harness-toast-cleanup");
+        cleanup.setDaemon(true);
+        cleanup.start();
+    }
+
+    /**
+     * Immediately stops any active chime, cancels the repeat timer, and removes the tray icon.
+     * Triggered automatically on console input (Enter) or when clicking the desktop notification/tray icon.
+     */
+    public static void stopPing() {
+        PING_GENERATION.incrementAndGet();
+
+        Thread running = ACTIVE_PING_THREAD.getAndSet(null);
+        if (running != null && running != Thread.currentThread()) {
+            running.interrupt();
         }
-        System.out.print("\007");
+
+        SourceDataLine line = ACTIVE_LINE.getAndSet(null);
+        if (line != null) {
+            try {
+                line.stop();
+                line.flush();
+                line.close();
+            } catch (Throwable ignored) {
+            }
+        }
+
+        removeTrayIcon();
+    }
+
+    private static void emitTerminalAlert(String notice) {
+        // Terminal bell + OSC 9 taskbar flash/alert (Windows Terminal, VS Code, iTerm2)
+        System.out.print("\007\u001B]9;" + Utils.collapseWhitespace(notice) + "\007");
         System.out.flush();
     }
+
+    private static void showOrUpdateDesktopNotification(String title, String message, TrayIcon.MessageType type) {
+        synchronized (TRAY_LOCK) {
+            try {
+                if (!SystemTray.isSupported()) {
+                    return;
+                }
+                if (activeTrayIcon == null) {
+                    BufferedImage img = new BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB);
+                    Graphics2D g = img.createGraphics();
+                    g.setColor(type == TrayIcon.MessageType.WARNING
+                            ? new Color(0xE67E22)
+                            : new Color(0x2E86DE));
+                    g.fillOval(1, 1, 14, 14);
+                    g.dispose();
+
+                    PopupMenu popup = new PopupMenu();
+                    MenuItem dismissItem = new MenuItem("Dismiss Alert");
+                    dismissItem.addActionListener(e -> stopPing());
+                    popup.add(dismissItem);
+
+                    TrayIcon icon = new TrayIcon(img, title + " (click to stop alert)", popup);
+                    icon.setImageAutoSize(true);
+
+                    // Windows fires ActionListener when the user clicks the toast notification or double-clicks the tray icon
+                    icon.addActionListener(e -> stopPing());
+                    // Single-clicking the tray icon also dismisses the repeating alert immediately
+                    icon.addMouseListener(new MouseAdapter() {
+                        @Override
+                        public void mouseClicked(MouseEvent e) {
+                            if (e.getButton() == MouseEvent.BUTTON1) {
+                                stopPing();
+                            }
+                        }
+                    });
+
+                    SystemTray.getSystemTray().add(icon);
+                    activeTrayIcon = icon;
+                }
+                activeTrayIcon.displayMessage(title, message, type);
+            } catch (AWTException | SecurityException | UnsupportedOperationException ignored) {
+                // Headless or restricted desktop session — fall back silently to audio + terminal bell
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void removeTrayIcon() {
+        synchronized (TRAY_LOCK) {
+            if (activeTrayIcon == null) {
+                return;
+            }
+            try {
+                if (SystemTray.isSupported()) {
+                    SystemTray.getSystemTray().remove(activeTrayIcon);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                activeTrayIcon = null;
+            }
+        }
+    }
+
+    private static void playAttentionChime(long gen) {
+        synchronized (AUDIO_LOCK) {
+            if (PING_GENERATION.get() != gen) {
+                return;
+            }
+            final float sampleRate = 44100f;
+            AudioFormat format = new AudioFormat(sampleRate, 16, 1, true, false);
+            try (SourceDataLine line = AudioSystem.getSourceDataLine(format)) {
+                ACTIVE_LINE.set(line);
+                try {
+                    line.open(format);
+                    line.start();
+
+                    if (PING_GENERATION.get() == gen) writeTone(line, sampleRate, 880.0, 110, 0.85);
+                    if (PING_GENERATION.get() == gen) writeSilence(line, sampleRate, 35);
+                    if (PING_GENERATION.get() == gen) writeTone(line, sampleRate, 1174.66, 110, 0.85);
+                    if (PING_GENERATION.get() == gen) writeSilence(line, sampleRate, 35);
+                    if (PING_GENERATION.get() == gen) writeTone(line, sampleRate, 1318.51, 200, 0.90);
+
+                    if (PING_GENERATION.get() == gen) {
+                        line.drain();
+                    }
+                    line.stop();
+                } finally {
+                    ACTIVE_LINE.compareAndSet(line, null);
+                }
+            } catch (Throwable ignored) {
+                if (PING_GENERATION.get() == gen) {
+                    try {
+                        Toolkit.getDefaultToolkit().beep();
+                    } catch (Throwable ignoredAgain) {
+                    }
+                }
+            }
+        }
+    }
+
+    private static void writeTone(SourceDataLine line, float sampleRate,
+                                  double freqHz, int durationMs, double volume) {
+        int totalSamples = (int) ((durationMs / 1000.0) * sampleRate);
+        int fadeSamples = Math.min(totalSamples / 4, (int) (0.010 * sampleRate));
+        byte[] buf = new byte[totalSamples * 2];
+        for (int i = 0; i < totalSamples; i++) {
+            double env = 1.0;
+            if (i < fadeSamples) {
+                env = (double) i / fadeSamples;
+            } else if (i > totalSamples - fadeSamples) {
+                env = (double) (totalSamples - i) / fadeSamples;
+            }
+            double angle = 2.0 * Math.PI * i * freqHz / sampleRate;
+            short sample = (short) (Math.sin(angle) * Short.MAX_VALUE * volume * env);
+            buf[2 * i] = (byte) (sample & 0xFF);
+            buf[2 * i + 1] = (byte) ((sample >> 8) & 0xFF);
+        }
+        line.write(buf, 0, buf.length);
+    }
+
+    private static void writeSilence(SourceDataLine line, float sampleRate, int durationMs) {
+        int totalSamples = (int) ((durationMs / 1000.0) * sampleRate);
+        line.write(new byte[totalSamples * 2], 0, totalSamples * 2);
+    }
+
+    private String readLine() {
+        try {
+            if (!scanner.hasNextLine()) {
+                return "";
+            }
+            return scanner.nextLine().trim();
+        } finally {
+            stopPing();
+        }
+    }
+
+    // =========================================================================
+    // INTERACTIVE GATES
+    // =========================================================================
 
     public static void printDelimiter() {
         System.out.print("\n----------------\n\n");
@@ -86,7 +361,7 @@ public class InteractionController {
         if (message != null && !message.isBlank()) {
             System.out.println("\n" + message);
         }
-        ping();
+        pingOnce(message == null || message.isBlank() ? "Workflow ended." : message);
     }
 
     public WorkflowLimits askAllLimits(WorkflowLimits defaults) {
@@ -183,9 +458,9 @@ public class InteractionController {
 
     private int askLimit(String title, String description, int defaultVal, int minVal) {
         System.out.printf("%n[%s]%n  %s%n", title, description);
-        ping();
+        ping("Configure limit: " + title);
         System.out.printf("  Value (default %d): ", defaultVal);
-        String input = scanner.nextLine().trim();
+        String input = readLine();
         if (input.isEmpty()) {
             return defaultVal;
         }
@@ -199,13 +474,14 @@ public class InteractionController {
 
     public boolean awaitConfirmRevertGate(String reason) {
         while (true) {
-            ping();
+            ping("Revert confirmation required: " + reason, TrayIcon.MessageType.WARNING);
             System.out.printf("%n[Revert Confirmation Required]%nReason: %s%n", reason);
             System.out.print("Revert all modified files to pre-Execute state? (y = revert changes, n = keep current changes):\n> ");
             if (!scanner.hasNextLine()) {
+                stopPing();
                 return false;
             }
-            String input = scanner.nextLine().trim();
+            String input = readLine();
             if (input.equalsIgnoreCase("y")) {
                 return true;
             }
@@ -223,7 +499,7 @@ public class InteractionController {
             String proposedUnderstanding) {
 
         while (true) {
-            ping();
+            ping("Stage 1 (Initial Understanding) ready for review.");
             System.out.printf("%n[Stage 1: Initial Understanding (Iteration %d)]%n", iteration);
             System.out.println("  Previous Understanding: " + latestUnderstanding);
             if (ambiguities != null && !ambiguities.isBlank() && !ambiguities.equalsIgnoreCase("NONE")) {
@@ -233,7 +509,7 @@ public class InteractionController {
             System.out.println("  Proposed Understanding ('y'): " + proposedUnderstanding);
             System.out.print("Action (y = proceed to Prepare, r = retry with same context, or type guidance text):\n> ");
 
-            String input = scanner.nextLine().trim();
+            String input = readLine();
             if (input.isEmpty()) {
                 System.out.println("Please enter 'y', 'r', or guidance text.");
                 continue;
@@ -250,10 +526,10 @@ public class InteractionController {
 
     public StageGateDecision awaitStageGate(String stageName, String nextStageName) {
         while (true) {
-            ping();
+            ping(stageName + " complete — ready to review before " + nextStageName + ".");
             System.out.printf("%n[%s Gate] Action (y = proceed to %s, r = retry with same context, or type guidance):%n> ",
                     stageName, nextStageName);
-            String input = scanner.nextLine().trim();
+            String input = readLine();
 
             if (input.isEmpty()) {
                 System.out.println("Please enter 'y', 'r', or guidance text.");
@@ -271,13 +547,13 @@ public class InteractionController {
 
     public PlanGateDecision awaitPlanStageGate(boolean allowPrevious) {
         while (true) {
-            ping();
+            ping("Stage 3 (Plan) ready for approval.");
             if (allowPrevious) {
                 System.out.print("\n[Plan Gate] Action (y = proceed to Execute & Verify, r = retry with same context, p = show previous plan before guidance, or type guidance):\n> ");
             } else {
                 System.out.print("\n[Plan Gate] Action (y = proceed to Execute & Verify, r = retry with same context, or type guidance):\n> ");
             }
-            String input = scanner.nextLine().trim();
+            String input = readLine();
             if (input.isEmpty()) {
                 continue;
             }
@@ -296,9 +572,9 @@ public class InteractionController {
 
     public VerifyFinalDecision awaitVerifyFinalGate() {
         while (true) {
-            ping();
+            ping("Stage 4 verification passed — ready to finalize.");
             System.out.print("\n[Stage 4: Verify Gate] Action (y = finalize changes and update summaries, n = revert all changes and exit, or type feedback to revise):\n> ");
-            String input = scanner.nextLine().trim();
+            String input = readLine();
 
             if (input.isEmpty()) {
                 System.out.println("Please enter 'y', 'n', or feedback text.");
@@ -320,10 +596,10 @@ public class InteractionController {
 
     public VerifyLimitDecision awaitVerifyLimitGate(String contextTitle, int attemptsDone) {
         while (true) {
-            ping();
             String label = (contextTitle == null || contextTitle.isBlank())
                     ? ""
                     : (" — " + contextTitle);
+            ping("Verification limit reached" + label + ".", TrayIcon.MessageType.WARNING);
             System.out.printf("%n[Verification Limit Reached%s: %d attempt(s) completed]%n", label, attemptsDone);
             System.out.println("Choose an option:");
             System.out.println("  c = continue with extra verification iterations (and optional feedback)");
@@ -331,7 +607,7 @@ public class InteractionController {
             System.out.println("  k = keep current changes as-is and exit");
             System.out.print("> ");
 
-            String input = scanner.nextLine().trim().toLowerCase(Locale.ROOT);
+            String input = readLine().toLowerCase(Locale.ROOT);
             if (input.equals("r")) {
                 return new VerifyLimitDecision(VerifyLimitType.REVERT, 0, "");
             }
@@ -342,7 +618,7 @@ public class InteractionController {
                 int extra = askPositiveInt("How many extra verification iterations for this step/stage only? (e.g., 2): ");
                 System.out.println("Optional feedback/guidance on the current generated changes (press Enter to skip):");
                 System.out.print("> ");
-                String feedback = scanner.nextLine().trim();
+                String feedback = readLine();
                 return new VerifyLimitDecision(VerifyLimitType.CONTINUE, extra, feedback);
             }
             System.out.println("Please enter 'c', 'r', or 'k'.");
@@ -356,7 +632,8 @@ public class InteractionController {
             String reason) {
         while (true) {
             printDelimiter();
-            ping();
+            ping("Approval needed: Step " + currentStepNumber + " requested backtracking to step(s) " + targetEarlierSteps + ".",
+                    TrayIcon.MessageType.WARNING);
             System.out.printf("[WARNING: Backtrack to Earlier Step Requested (during Step %d)]%n", currentStepNumber);
             System.out.println("  Earlier step(s) requested to revert: " + targetEarlierSteps);
             if (dependentSteps != null && !dependentSteps.isEmpty()) {
@@ -369,7 +646,7 @@ public class InteractionController {
             System.out.println("  c = revert and retry (with optional guidance)");
             System.out.print("> ");
 
-            String input = scanner.nextLine().trim().toLowerCase(Locale.ROOT);
+            String input = readLine().toLowerCase(Locale.ROOT);
             if (input.equals("y") || input.equals("yes")) {
                 return new BacktrackDecision(BacktrackDecisionType.YES_REVERT, "");
             }
@@ -379,7 +656,7 @@ public class InteractionController {
             if (input.equals("c")) {
                 System.out.println("Optional guidance for retrying the reverted step(s) (press Enter to skip):");
                 System.out.print("> ");
-                String guidance = scanner.nextLine().trim();
+                String guidance = readLine();
                 return new BacktrackDecision(BacktrackDecisionType.REVERT_WITH_GUIDANCE, guidance);
             }
             System.out.println("Please enter 'y', 'n', or 'c'.");
@@ -392,7 +669,7 @@ public class InteractionController {
             String cascadeReason) {
         while (true) {
             printDelimiter();
-            ping();
+            ping("Confirmation needed: your feedback would cascade to other steps.", TrayIcon.MessageType.WARNING);
             System.out.println("[WARNING: Your Feedback Would Cascade to Other Steps]");
             System.out.println("  Step(s) directly referenced by guidance: "
                     + (mentionedSteps == null || mentionedSteps.isEmpty() ? "(None)" : mentionedSteps));
@@ -406,7 +683,7 @@ public class InteractionController {
             System.out.println("  n = cancel feedback and keep current changes untouched");
             System.out.print("> ");
 
-            String input = scanner.nextLine().trim().toLowerCase(Locale.ROOT);
+            String input = readLine().toLowerCase(Locale.ROOT);
             if (input.equals("y") || input.equals("yes")) {
                 return new CascadeDecision(CascadeDecisionType.PROCEED, "");
             }
@@ -416,7 +693,7 @@ public class InteractionController {
             if (input.equals("g")) {
                 System.out.println("Enter your revised guidance:");
                 System.out.print("> ");
-                String revised = scanner.nextLine().trim();
+                String revised = readLine();
                 if (revised.isEmpty()) {
                     System.out.println("Guidance cannot be empty. Choose 'n' to cancel or enter revised guidance.");
                     continue;
@@ -427,12 +704,40 @@ public class InteractionController {
         }
     }
 
+    public PlanRevisionDecision awaitPlanRevisionApprovalGate(String planDiffDisplay) {
+        while (true) {
+            printDelimiter();
+            ping("Revised Stage 4 plan ready for approval.");
+            System.out.println("[Proposed Stage 4 Plan Update (Old Plan vs. New Plan)]");
+            System.out.println(planDiffDisplay == null || planDiffDisplay.isBlank()
+                    ? "(No differences detected)"
+                    : planDiffDisplay);
+            System.out.print("\n[Plan Update Gate] Action (y = accept revised plan, r = retry integration, n = cancel & keep current plan, or type revised guidance):\n> ");
+
+            String input = readLine();
+            if (input.isEmpty()) {
+                System.out.println("Please enter 'y', 'r', 'n', or revised guidance text.");
+                continue;
+            }
+            if (input.equalsIgnoreCase("y") || input.equalsIgnoreCase("yes")) {
+                return new PlanRevisionDecision(PlanRevisionDecisionType.YES, "");
+            }
+            if (input.equalsIgnoreCase("r") || input.equalsIgnoreCase("retry")) {
+                return new PlanRevisionDecision(PlanRevisionDecisionType.RETRY, "");
+            }
+            if (input.equalsIgnoreCase("n") || input.equalsIgnoreCase("no") || input.equalsIgnoreCase("cancel")) {
+                return new PlanRevisionDecision(PlanRevisionDecisionType.CANCEL, "");
+            }
+            return new PlanRevisionDecision(PlanRevisionDecisionType.REVISE_GUIDANCE, input);
+        }
+    }
+
     public int awaitStepRetryIncreaseGate(String stepDescription, int currentLimit) {
         while (true) {
-            ping();
+            ping("Local validation retry limit reached: " + stepDescription, TrayIcon.MessageType.WARNING);
             System.out.printf("%n[Local Validation Limit Reached: %s (%d)]%n", stepDescription, currentLimit);
             System.out.print("Enter a positive number of additional retries for this step only, or 'a' to abort:\n> ");
-            String input = scanner.nextLine().trim();
+            String input = readLine();
 
             if (input.equalsIgnoreCase("a") || input.equals("0")) {
                 return 0;
@@ -451,7 +756,7 @@ public class InteractionController {
     private int askPositiveInt(String prompt) {
         while (true) {
             System.out.print(prompt);
-            String raw = scanner.nextLine().trim();
+            String raw = readLine();
             try {
                 int val = Integer.parseInt(raw);
                 if (val > 0) return val;
@@ -463,10 +768,10 @@ public class InteractionController {
 
     public int awaitLimitIncreaseGate(String limitDescription, int currentLimit) {
         while (true) {
-            ping();
+            ping("Iteration limit reached: " + limitDescription, TrayIcon.MessageType.WARNING);
             System.out.printf("%n[Iteration Limit Reached: %s (%d)]%n", limitDescription, currentLimit);
             System.out.print("Enter a positive number of additional iterations for this stage only, or 'c' to continue with current output:\n> ");
-            String input = scanner.nextLine().trim();
+            String input = readLine();
 
             if (input.equalsIgnoreCase("c") || input.equals("0")) {
                 return 0;
@@ -483,9 +788,9 @@ public class InteractionController {
     }
 
     public Path askPath(String message, String defaultPath) {
-        ping();
+        ping(message);
         System.out.print(message + " (default '" + defaultPath + "'): ");
-        String raw = scanner.nextLine().trim();
+        String raw = readLine();
         return Paths.get(raw.isEmpty() ? defaultPath : raw).toAbsolutePath().normalize();
     }
 }
