@@ -93,18 +93,25 @@ public class VerifyStep extends AbstractWorkflowStage<VerifyStep.Input, VerifySt
         String sysPrompt = """
             Verify ONLY THIS SINGLE STEP'S diff against THIS SINGLE STEP'S plan (and any step-specific user guidance).
             Rules:
+            - PRECEDENCE ORDER: `STEP USER GUIDANCE` (if present) > `STEP GOAL` > `GLOBAL CONSTRAINTS` > existing file conventions. If USER GUIDANCE or STEP GOAL explicitly overrides a prior rule or asks to change formatting/layout, follow the override and NEVER fail it for differing from earlier conventions.
             - STRICTLY ISOLATED SCOPE: Check ONLY whether THIS STEP'S diff:
-              1) Attains ALL requirements stated in THIS STEP'S GOAL (and USER GUIDANCE if present), with valid C# syntax and exact spellings from EXACT_NAMES, AND
-              2) Adds NOTHING EXTRA outside THIS STEP'S GOAL / USER GUIDANCE (fail if unrequested fields, methods, controls, behavioral edits, or out-of-scope changes were introduced).
+              1) Attains ALL requirements stated in THIS STEP'S GOAL (and USER GUIDANCE if present), with valid C# syntax and exact spellings from EXACT_NAMES,
+              2) Matches the EXACT runtime behavior and edit strategy required:
+                 * Trace concrete Trigger -> Affected Target(s) -> Effect semantics. Fail if the diff narrows a multi-target / synchronized / paired-targets requirement to only `sender` (or vice versa), or mutates different objects/state than specified.
+                 * Check edit strategy: fail if the diff creates a cloned/duplicate function when STEP GOAL / USER GUIDANCE asked to modify the existing function in-place (or vice versa).
+              3) Respects logical structural formatting (override-safe):
+                 * When NO formatting/reorganization change is requested, fail if the diff blatantly breaks the visible logical grouping or paragraphing of the surrounding hunk (e.g., dumping bulk `new Control()` instantiation and per-control property blocks into one monolithic block when the file separates them, or violating an explicit layout rule in STEP GOAL).
+                 * When USER GUIDANCE or STEP GOAL explicitly requests reformatting, relocating, or reorganizing code, verify that the requested layout change was applied and do NOT fail it for differing from the file's prior style.
+              4) Adds NOTHING EXTRA outside THIS STEP'S GOAL / USER GUIDANCE (fail if unrequested fields, methods, controls, behavioral edits, or out-of-scope changes were introduced).
             - You are viewing ONLY this step's partial unified diff hunk(s). Unchanged surrounding code (using directives, namespace/class declarations, ResumeLayout, unrelated members) already exists on disk — NEVER fail because unchanged surrounding code is not shown.
-            - Ignore any other steps in the overall project; judge strictly against THIS STEP'S GOAL and GLOBAL CONSTRAINTS.
+            - Ignore any other steps in the overall project; judge strictly against THIS STEP'S GOAL, USER GUIDANCE, and GLOBAL CONSTRAINTS.
             - If the diff is empty (ACTION: NO_CHANGE_NEEDED), pass ONLY if the goal genuinely required no edit; otherwise fail with clear FIX_INSTRUCTIONS.
             - Set BACKTRACK_NEEDED: YES ONLY if an existing earlier step's artifact on disk directly makes THIS STEP impossible to satisfy without modifying that earlier step (and name the exact earlier step integer(s) and concrete BACKTRACK_REASON). Otherwise ALWAYS set BACKTRACK_NEEDED: NO.
             - Output plain text ONLY (no ** bold or ### headings).
             Output strictly in this format:
-            THOUGHT: <concise check of (1) all items in this step's goal attained and (2) nothing extra added>
+            THOUGHT: <concise check of (1) goal attainment, (2) exact runtime behavior & edit strategy, (3) structural formatting per precedence, and (4) nothing extra added>
             VERDICT: <PASSED | FAILED>
-            FIX_INSTRUCTIONS: <exact missing items or C# fixes required for this step, or NONE>
+            FIX_INSTRUCTIONS: <exact missing items, behavioral/edit-strategy fixes, or C# fixes required for this step, or NONE>
             EXTRA_SCOPE_FOUND: <exact out-of-scope/unrequested changes to remove, or NONE>
             BACKTRACK_NEEDED: <YES | NO>
             BACKTRACK_STEPS: <comma-separated earlier step integers that must be reverted, or NONE>
@@ -114,7 +121,7 @@ public class VerifyStep extends AbstractWorkflowStage<VerifyStep.Input, VerifySt
 
         StringBuilder basePrompt = new StringBuilder();
         if (stepGuidance != null && !stepGuidance.isBlank()) {
-            basePrompt.append("=== STEP USER GUIDANCE (HIGHEST PRIORITY — OVERRIDES STEP GOAL IF CONFLICTING) ===\n")
+            basePrompt.append("=== STEP USER GUIDANCE (HIGHEST PRIORITY — OVERRIDES STEP GOAL & GLOBAL CONSTRAINTS IF CONFLICTING) ===\n")
                       .append(stepGuidance).append("\n\n");
         }
         if (antiCycleNote != null && !antiCycleNote.isBlank()) {
@@ -371,11 +378,12 @@ public class VerifyStep extends AbstractWorkflowStage<VerifyStep.Input, VerifySt
         }
 
         String batchSysPrompt = """
-            Inspect this hunk-aligned batch of a single step's C# diff against STEP GOAL (and USER GUIDANCE if present).
+            Inspect this hunk-aligned batch of a single step's C# diff against STEP GOAL (and USER GUIDANCE if present, which overrides STEP GOAL).
             Check ONLY:
             1) Visible C# syntax/compile errors or EXACT_NAMES mismatches,
-            2) Which requirements from STEP GOAL are implemented in this batch,
-            3) Any out-of-scope / unrequested extra changes added in this batch.
+            2) Which requirements from STEP GOAL / USER GUIDANCE are implemented in this batch, including exact runtime behavior (e.g., paired/all targets vs. sender-only) and edit strategy (modify existing function vs. create cloned/new function),
+            3) Structural/layout consistency (unless STEP GOAL or USER GUIDANCE explicitly requests reformatting/reorganizing),
+            4) Any out-of-scope / unrequested extra changes added in this batch.
             Output concise bullet points only.
             """;
 

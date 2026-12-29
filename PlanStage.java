@@ -347,7 +347,6 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                     SharedContract repaired = null;
                     Set<Integer> localBrokenSteps = extractIsolatedRepairableSteps(det.hardErrors(), candidate.tasks().size());
 
-                    // Prefer scoped step-level repair when only 1-2 steps have local target/anchor errors
                     if (!localBrokenSteps.isEmpty() && localBrokenSteps.size() <= 2) {
                         repaired = repairBrokenStepsScoped(
                                 candidate, localBrokenSteps, det.hardErrors(),
@@ -392,7 +391,6 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                         }
                     }
 
-                    // Allow explicit deletes and valid duplicate-location merges, while rejecting repairs that silently drop unrelated tasks
                     int allowedReduction = countExplicitDeleteErrors(det.hardErrors())
                             + countDuplicateMergeSavings(det.hardErrors());
                     int minAcceptableTasks = Math.max(1, candidate.tasks().size() - Math.max(1, allowedReduction));
@@ -420,7 +418,6 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                 reviewNotes.addAll(det.hardErrors());
                 reviewNotes.addAll(det.warnings());
 
-                // Only run the no-think advisory check when any think call actually fell back to no-think mode
                 if (didTurnFallbackToNoThink()) {
                     reviewNotes.add("- [Notice] Plan generation hit maxReasoningChunks and fell back to no-think mode. Review carefully, press 'r' to retry, or increase maxReasoningChunks.");
                     if (det.hardErrors().isEmpty()) {
@@ -435,7 +432,6 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                 displayedContract = candidate;
                 displayedLabels = det.resolvedLabelsByStep();
                 displayedNotes = String.join("\n", reviewNotes);
-                // Display-only 0-LLM Old Plan vs. New Plan diff (never persisted)
                 displayedDiff = (isGuidedFocus && baselineProposal != null)
                         ? formatDeterministicPlanDiff(baselineProposal, displayedContract, splitOriginMap)
                         : "";
@@ -457,7 +453,6 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                         return displayedContract;
                     }
                     case RETRY -> {
-                        // Invalidate sifted tiers and cached anchors so 'r' regenerates completely fresh
                         cachedSiftFocusKey = "";
                         cachedSifted = null;
                         cachedAnchorFocusKey = "";
@@ -978,6 +973,19 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             String exactNames,
             List<PlannedTask> orderedTasks,
             Set<Integer> focusSteps) {
+        return validateRevisedTasksDeterministic(
+                workspaceDir, diffManager, exactNames, orderedTasks, focusSteps,
+                Collections.emptyMap(), Collections.emptySet());
+    }
+
+    public static List<String> validateRevisedTasksDeterministic(
+            Path workspaceDir,
+            DiffAndPatchManager diffManager,
+            String exactNames,
+            List<PlannedTask> orderedTasks,
+            Set<Integer> focusSteps,
+            Map<Path, DiffAndPatchManager.SimulatedFileState> simulatedPostRollbackFiles,
+            Set<String> revertedOnlySymbols) {
         List<String> errors = new ArrayList<>();
         if (orderedTasks == null || orderedTasks.isEmpty()) {
             errors.add("- Revised plan contains 0 executable tasks.");
@@ -987,121 +995,235 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             errors.add("- EXACT_NAMES contains shorthand/wildcard ('etc.', '...', or '*'). List every identifier explicitly.");
         }
 
+        Map<Path, DiffAndPatchManager.SimulatedFileState> simMap =
+                (simulatedPostRollbackFiles == null) ? Collections.emptyMap() : simulatedPostRollbackFiles;
+        Set<String> revertedSyms =
+                (revertedOnlySymbols == null) ? Collections.emptySet() : revertedOnlySymbols;
+
+        Map<Path, Path> tempFileByOrigPath = new HashMap<>();
         Map<Path, String> fileTextCache = new HashMap<>();
         Map<Path, CsStructuralParser.ParsedFile> parsedFileCache = new HashMap<>();
         Set<String> plannedCreatedFiles = new HashSet<>();
         Map<String, Integer> createdFileOrderPos = new HashMap<>();
         Map<String, Integer> createdFileStepNum = new HashMap<>();
 
-        for (int idx = 0; idx < orderedTasks.size(); idx++) {
-            PlannedTask t = orderedTasks.get(idx);
-            String fl = t.file().toLowerCase(Locale.ROOT);
-            if (t.suggestedAction() == DiffAndPatchManager.ActionType.CREATE_FILE) {
-                createdFileOrderPos.putIfAbsent(fl, idx);
-                createdFileStepNum.putIfAbsent(fl, t.stepNumber());
-            }
-            Path p = workspaceDir.resolve(t.file()).toAbsolutePath().normalize();
-            if (Files.exists(p)) {
-                fileTextCache.computeIfAbsent(p, path -> {
+        try {
+            // Materialize simulated post-rollback files into temporary files for AST/symbol/anchor validation
+            for (var entry : simMap.entrySet()) {
+                Path origPath = entry.getKey().toAbsolutePath().normalize();
+                DiffAndPatchManager.SimulatedFileState sim = entry.getValue();
+                if (sim != null && sim.exists()) {
+                    String joined = String.join("\n", sim.lines());
+                    fileTextCache.put(origPath, joined);
                     try {
-                        return Files.readString(path);
-                    } catch (IOException e) {
-                        return "";
+                        Path tmp = Files.createTempFile("harness_sim_", ".cs");
+                        Files.write(tmp, sim.lines());
+                        tempFileByOrigPath.put(origPath, tmp);
+                    } catch (IOException ignored) {
                     }
-                });
+                } else if (sim != null) {
+                    fileTextCache.put(origPath, "");
+                }
+            }
+
+            for (int idx = 0; idx < orderedTasks.size(); idx++) {
+                PlannedTask t = orderedTasks.get(idx);
+                String fl = t.file().toLowerCase(Locale.ROOT);
+                if (t.suggestedAction() == DiffAndPatchManager.ActionType.CREATE_FILE) {
+                    createdFileOrderPos.putIfAbsent(fl, idx);
+                    createdFileStepNum.putIfAbsent(fl, t.stepNumber());
+                }
+                Path p = workspaceDir.resolve(t.file()).toAbsolutePath().normalize();
+                if (!simMap.containsKey(p) && Files.exists(p)) {
+                    fileTextCache.computeIfAbsent(p, path -> {
+                        try {
+                            return Files.readString(path);
+                        } catch (IOException e) {
+                            return "";
+                        }
+                    });
+                }
+            }
+
+            // Track which reverted-only symbols are re-produced by an earlier step in orderedTasks
+            Map<String, Integer> reproducedByOrderPos = new HashMap<>();
+            if (!revertedSyms.isEmpty()) {
+                for (String sym : revertedSyms) {
+                    if (sym == null || sym.length() < 3) continue;
+                    Pattern symPat = Utils.wholeIdentifierPattern(sym, false);
+                    for (int idx = 0; idx < orderedTasks.size(); idx++) {
+                        if (scoreSymbolProducerStep(orderedTasks.get(idx), sym, symPat) > 0) {
+                            reproducedByOrderPos.putIfAbsent(sym.toLowerCase(Locale.ROOT), idx);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            for (int idx = 0; idx < orderedTasks.size(); idx++) {
+                PlannedTask t = orderedTasks.get(idx);
+                String fileLower = t.file().toLowerCase(Locale.ROOT);
+                if (t.suggestedAction() == DiffAndPatchManager.ActionType.CREATE_FILE) {
+                    plannedCreatedFiles.add(fileLower);
+                }
+                if (focusSteps != null && !focusSteps.isEmpty() && !focusSteps.contains(t.stepNumber())) {
+                    continue;
+                }
+
+                if (isSummaryPath(t.file())) {
+                    errors.add("- Step " + t.stepNumber() + " targets forbidden summary path: " + t.file());
+                    continue;
+                }
+                if (t.goal() == null || t.goal().isBlank()) {
+                    errors.add("- Step " + t.stepNumber() + " (" + t.file() + " :: " + t.targetName() + ") has an empty GOAL.");
+                    continue;
+                }
+                if (ABBREVIATION_PATTERN.matcher(t.goal()).find()) {
+                    errors.add("- Step " + t.stepNumber() + " (" + t.file() + " :: " + t.targetName()
+                            + ") GOAL contains shorthand/wildcard ('etc.', '...', or '*').");
+                }
+
+                // Fence off symbols that belonged exclusively to reverted/canceled steps
+                if (!revertedSyms.isEmpty()) {
+                    String bareTarget = Utils.extractBareIdentifier(t.targetName());
+                    for (String revSym : revertedSyms) {
+                        if (revSym == null || revSym.length() < 3) continue;
+                        String revLower = revSym.toLowerCase(Locale.ROOT);
+                        Integer reproPos = reproducedByOrderPos.get(revLower);
+                        boolean reproducedEarlier = (reproPos != null && reproPos < idx);
+
+                        if (!reproducedEarlier && bareTarget.equalsIgnoreCase(revSym)
+                                && t.suggestedAction() != DiffAndPatchManager.ActionType.CREATE_FILE) {
+                            errors.add(String.format(
+                                    "- Step %d targets '%s', which was introduced by a step being reverted/canceled and will NOT exist on disk after rollback. Target an existing symbol on disk instead.",
+                                    t.stepNumber(), revSym));
+                        } else if (!reproducedEarlier && t.anchor() != null && !t.anchor().isBlank()
+                                && Utils.containsWholeIdentifier(t.anchor(), revSym, false)) {
+                            errors.add(String.format(
+                                    "- Step %d anchors on '%s', which belongs to a step being reverted/canceled and will NOT exist after rollback.",
+                                    t.stepNumber(), revSym));
+                        } else if (!reproducedEarlier
+                                && t.suggestedAction() == DiffAndPatchManager.ActionType.MODIFY
+                                && Utils.containsWholeIdentifier(t.goal(), revSym, false)
+                                && (reproPos == null || reproPos != idx)) {
+                            errors.add(String.format(
+                                    "- Step %d references/modifies '%s', which belongs to a reverted/canceled step and is not produced by any earlier step.",
+                                    t.stepNumber(), revSym));
+                        }
+                    }
+                }
+
+                if (t.suggestedAction() == DiffAndPatchManager.ActionType.CREATE_FILE) {
+                    continue;
+                }
+
+                Path origCsFile = workspaceDir.resolve(t.file()).toAbsolutePath().normalize();
+                DiffAndPatchManager.SimulatedFileState sim = simMap.get(origCsFile);
+                boolean fileExistsPostRollback = (sim != null) ? sim.exists() : Files.exists(origCsFile);
+                Path parseTargetFile = tempFileByOrigPath.getOrDefault(origCsFile, origCsFile);
+
+                if (!fileExistsPostRollback) {
+                    Integer createPos = createdFileOrderPos.get(fileLower);
+                    if (createPos != null && createPos > idx) {
+                        errors.add(String.format(
+                                "- Chronological order error: Step %d edits %s before Step %d creates it.",
+                                t.stepNumber(), t.file(), createdFileStepNum.get(fileLower)));
+                    } else if (!plannedCreatedFiles.contains(fileLower)) {
+                        errors.add("- Step " + t.stepNumber() + " targets non-existent file (or file removed by rollback): " + t.file());
+                    }
+                    continue;
+                }
+
+                // Phantom-removal check against the post-rollback file text
+                String postRollbackText = fileTextCache.getOrDefault(origCsFile, "");
+                if (!postRollbackText.isEmpty()) {
+                    Matcher pm = PHANTOM_REMOVAL_PATTERN.matcher(t.goal());
+                    while (pm.find()) {
+                        String candidateSym = pm.group(1).trim();
+                        String lower = candidateSym.toLowerCase(Locale.ROOT);
+                        if (NON_SYMBOL_REMOVAL_WORDS.contains(lower)) continue;
+                        boolean looksLikeCodeIdentifier = candidateSym.contains("_")
+                                || candidateSym.matches(".*[a-z][A-Z].*")
+                                || candidateSym.matches("^[A-Z][A-Za-z0-9_]*[A-Z][a-z].*");
+                        if (!looksLikeCodeIdentifier) continue;
+                        Integer reproPos = reproducedByOrderPos.get(lower);
+                        boolean existsInPostRollback = Utils.containsWholeIdentifier(postRollbackText, candidateSym, false)
+                                || (reproPos != null && reproPos < idx);
+                        if (!existsInPostRollback) {
+                            errors.add(String.format(
+                                    "- Step %d tries to remove '%s' from %s, but '%s' does NOT exist on disk (not implemented or already removed by rollback).",
+                                    t.stepNumber(), candidateSym, t.file(), candidateSym));
+                            break;
+                        }
+                    }
+                }
+
+                boolean isSection = "SECTION".equalsIgnoreCase(t.targetType());
+                boolean hasAnchor = t.anchor() != null && !t.anchor().isBlank();
+                if (isSection && !hasAnchor) {
+                    errors.add("- Step " + t.stepNumber() + " (" + t.file() + ") has TYPE: SECTION with ANCHOR: NONE.");
+                    continue;
+                }
+
+                DiffAndPatchManager.LiveLineSpan resolvedSpan = null;
+                if (hasAnchor) {
+                    if (isCommentOnlyAnchor(t.anchor()) || isBareBraceAnchor(t.anchor())) {
+                        errors.add("- Step " + t.stepNumber() + " (" + t.file() + ") uses invalid comment/bare-brace anchor: '" + t.anchor() + "'.");
+                        continue;
+                    }
+                    Optional<DiffAndPatchManager.AnchorResolution> res;
+                    if (sim != null && diffManager != null) {
+                        res = diffManager.resolveSectionAnchorAgainstSimulatedState(
+                                origCsFile, parseTargetFile, sim.lines(), sim.keptHistory(),
+                                t.targetType(), t.targetName(), t.anchor(), t.suggestedAction(), t.goal());
+                    } else if (diffManager != null) {
+                        res = diffManager.resolveLiveSectionAnchorDetailed(
+                                origCsFile, t.targetType(), t.targetName(), t.anchor(), t.suggestedAction(), t.goal());
+                    } else {
+                        res = DiffAndPatchManager.resolveStaticSectionAnchorDetailed(
+                                origCsFile, t.targetType(), t.targetName(), t.anchor(), t.suggestedAction(), t.goal());
+                    }
+                    if (res.isEmpty()) {
+                        errors.add("- Step " + t.stepNumber() + " (" + t.file() + ") ANCHOR '" + t.anchor() + "' does not resolve on post-rollback disk state.");
+                        continue;
+                    }
+                    if (res.get().ambiguous()) {
+                        errors.add("- Step " + t.stepNumber() + " (" + t.file() + ") ANCHOR '" + t.anchor() + "' is ambiguous (" + res.get().detail() + ").");
+                        continue;
+                    }
+                    resolvedSpan = res.get().span();
+                } else {
+                    Optional<DiffAndPatchManager.LiveLineSpan> sym =
+                            DiffAndPatchManager.resolveLiveSymbolSpan(parseTargetFile, t.targetType(), t.targetName(), t.goal());
+                    if (sym.isEmpty()) {
+                        errors.add("- Step " + t.stepNumber() + " (" + t.file() + ") TARGET '" + t.targetName() + "' does not match an existing symbol on post-rollback disk state.");
+                        continue;
+                    }
+                    resolvedSpan = sym.get();
+                }
+
+                boolean isFieldGoal = "VARIABLE".equalsIgnoreCase(t.targetType())
+                        || "FIELD".equalsIgnoreCase(t.targetType())
+                        || FIELD_DECLARATION_GOAL_PATTERN.matcher(t.goal()).find();
+                if (resolvedSpan != null && isFieldGoal) {
+                    String enclosing = findEnclosingMethodName(parseTargetFile, resolvedSpan.startLine(), parsedFileCache);
+                    if (enclosing != null) {
+                        errors.add(String.format(
+                                "- Step %d declares class field(s) inside method '%s' in %s (invalid C#).",
+                                t.stepNumber(), enclosing, t.file()));
+                    }
+                }
+            }
+
+            checkChronologicalOrdering(exactNames == null ? "" : exactNames, orderedTasks, fileTextCache, errors);
+        } finally {
+            for (Path tmp : tempFileByOrigPath.values()) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                }
             }
         }
-
-        for (int idx = 0; idx < orderedTasks.size(); idx++) {
-            PlannedTask t = orderedTasks.get(idx);
-            String fileLower = t.file().toLowerCase(Locale.ROOT);
-            if (t.suggestedAction() == DiffAndPatchManager.ActionType.CREATE_FILE) {
-                plannedCreatedFiles.add(fileLower);
-            }
-            if (focusSteps != null && !focusSteps.isEmpty() && !focusSteps.contains(t.stepNumber())) {
-                continue;
-            }
-
-            if (isSummaryPath(t.file())) {
-                errors.add("- Step " + t.stepNumber() + " targets forbidden summary path: " + t.file());
-                continue;
-            }
-            if (t.goal() == null || t.goal().isBlank()) {
-                errors.add("- Step " + t.stepNumber() + " (" + t.file() + " :: " + t.targetName() + ") has an empty GOAL.");
-                continue;
-            }
-            if (ABBREVIATION_PATTERN.matcher(t.goal()).find()) {
-                errors.add("- Step " + t.stepNumber() + " (" + t.file() + " :: " + t.targetName()
-                        + ") GOAL contains shorthand/wildcard ('etc.', '...', or '*').");
-            }
-            if (t.suggestedAction() == DiffAndPatchManager.ActionType.CREATE_FILE) {
-                continue;
-            }
-
-            Path csFile = workspaceDir.resolve(t.file()).toAbsolutePath().normalize();
-            if (!Files.exists(csFile)) {
-                Integer createPos = createdFileOrderPos.get(fileLower);
-                if (createPos != null && createPos > idx) {
-                    errors.add(String.format(
-                            "- Chronological order error: Step %d edits %s before Step %d creates it.",
-                            t.stepNumber(), t.file(), createdFileStepNum.get(fileLower)));
-                } else if (!plannedCreatedFiles.contains(fileLower)) {
-                    errors.add("- Step " + t.stepNumber() + " targets non-existent file (not created earlier): " + t.file());
-                }
-                continue;
-            }
-
-            boolean isSection = "SECTION".equalsIgnoreCase(t.targetType());
-            boolean hasAnchor = t.anchor() != null && !t.anchor().isBlank();
-            if (isSection && !hasAnchor) {
-                errors.add("- Step " + t.stepNumber() + " (" + t.file() + ") has TYPE: SECTION with ANCHOR: NONE.");
-                continue;
-            }
-
-            DiffAndPatchManager.LiveLineSpan resolvedSpan = null;
-            if (hasAnchor) {
-                if (isCommentOnlyAnchor(t.anchor()) || isBareBraceAnchor(t.anchor())) {
-                    errors.add("- Step " + t.stepNumber() + " (" + t.file() + ") uses invalid comment/bare-brace anchor: '" + t.anchor() + "'.");
-                    continue;
-                }
-                Optional<DiffAndPatchManager.AnchorResolution> res = (diffManager != null)
-                        ? diffManager.resolveLiveSectionAnchorDetailed(
-                                csFile, t.targetType(), t.targetName(), t.anchor(), t.suggestedAction(), t.goal())
-                        : DiffAndPatchManager.resolveStaticSectionAnchorDetailed(
-                                csFile, t.targetType(), t.targetName(), t.anchor(), t.suggestedAction(), t.goal());
-                if (res.isEmpty()) {
-                    errors.add("- Step " + t.stepNumber() + " (" + t.file() + ") ANCHOR '" + t.anchor() + "' does not resolve on disk.");
-                    continue;
-                }
-                if (res.get().ambiguous()) {
-                    errors.add("- Step " + t.stepNumber() + " (" + t.file() + ") ANCHOR '" + t.anchor() + "' is ambiguous (" + res.get().detail() + ").");
-                    continue;
-                }
-                resolvedSpan = res.get().span();
-            } else {
-                Optional<DiffAndPatchManager.LiveLineSpan> sym =
-                        DiffAndPatchManager.resolveLiveSymbolSpan(csFile, t.targetType(), t.targetName(), t.goal());
-                if (sym.isEmpty()) {
-                    errors.add("- Step " + t.stepNumber() + " (" + t.file() + ") TARGET '" + t.targetName() + "' does not match an existing symbol on disk.");
-                    continue;
-                }
-                resolvedSpan = sym.get();
-            }
-
-            boolean isFieldGoal = "VARIABLE".equalsIgnoreCase(t.targetType())
-                    || "FIELD".equalsIgnoreCase(t.targetType())
-                    || FIELD_DECLARATION_GOAL_PATTERN.matcher(t.goal()).find();
-            if (resolvedSpan != null && isFieldGoal) {
-                String enclosing = findEnclosingMethodName(csFile, resolvedSpan.startLine(), parsedFileCache);
-                if (enclosing != null) {
-                    errors.add(String.format(
-                            "- Step %d declares class field(s) inside method '%s' in %s (invalid C#).",
-                            t.stepNumber(), enclosing, t.file()));
-                }
-            }
-        }
-
-        checkChronologicalOrdering(exactNames == null ? "" : exactNames, orderedTasks, fileTextCache, errors);
         return errors;
     }
 
@@ -1503,8 +1625,10 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         String sysPrompt = """
             Split ONE unexecuted draft task into the requested sequential parts cleanly, placing each part at its requested code location.
             CRITICAL RULES:
+            - PRECEDENCE ORDER: USER GUIDANCE > ORIGINAL STEP > existing file conventions (allow any explicit formatting/reorganization requested by USER GUIDANCE).
             - UNEXECUTED DRAFT RULE: ORIGINAL STEP has NOT been executed on disk yet — workspace files are completely unmodified. Write every split part so it applies directly to the unmodified file on disk.
             - PARTITION CLEANLY: Apply USER GUIDANCE completely and move every relevant clause from ORIGINAL STEP into the appropriate part with ZERO overlap/duplication and ZERO dropped details.
+            - CONCRETE BEHAVIOR & EDIT STRATEGY: For any `FUNCTION` part, state explicit Trigger -> Affected Target(s) -> Effect behavior and whether to modify an existing function in-place (`MODIFY`) vs. create a new one (`INSERT_AFTER`).
             - DISTINCT LOCATIONS: When the parts target different code locations, pick the exact matching `LINE <n> :: ...` anchor (or existing symbol TARGET) for EACH part from CANDIDATE ANCHORS PER PART.
             - TARGET MUST BE ON DISK: Choose TARGET strictly from ALLOWED EXISTING TARGETS (never invent a symbol or pick one from PLANNED-ONLY SYMBOLS).
             - Class field declarations MUST target existing `VARIABLE` fields outside methods (never inside `InitializeComponent` or any method).
@@ -1578,8 +1702,10 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         String sysPrompt = """
             Rewrite this draft task to thoroughly apply USER GUIDANCE.
             CRITICAL RULES:
+            - PRECEDENCE ORDER: USER GUIDANCE > ORIGINAL STEP > existing file conventions (fully apply any requested formatting/structural changes or overrides to prior rules).
             - UNEXECUTED DRAFT RULE: ORIGINAL STEP has NOT been executed on disk yet — workspace files are completely unmodified.
               * If USER GUIDANCE asks to modify, adjust, or replace a calculation, field, control, or method that ORIGINAL STEP was adding/inserting, keep ORIGINAL STEP's insertion action (`INSERT_AFTER` / `INSERT_BEFORE` on its existing on-disk TARGET) and rewrite GOAL so it inserts the updated version directly. NEVER switch ACTION to `MODIFY` targeting a symbol that does not exist on disk yet.
+            - CONCRETE BEHAVIOR & EDIT STRATEGY: For `FUNCTION` tasks, state concrete Trigger -> Affected Target(s) -> Effect behavior (e.g., whether an action affects only `sender` vs. all paired/related targets) and explicitly specify modifying the existing function in-place (`MODIFY`) vs. creating a new function (`INSERT_AFTER`). Never create cloned/duplicate functions unless requested.
             - FULL GUIDANCE AUTHORITY: Apply USER GUIDANCE completely, replacing any contradicted clauses in ORIGINAL STEP. You MAY update ACTION, TYPE, TARGET, ANCHOR, DEPS, and GOAL whenever USER GUIDANCE changes how or where the edit should occur.
             - TARGET MUST BE ON DISK: TARGET must ALWAYS be an existing C# symbol on disk from ALLOWED EXISTING TARGETS (never a symbol from PLANNED-ONLY SYMBOLS).
             - Class field declarations MUST target existing `VARIABLE` fields outside methods (never inside `InitializeComponent` or any method).
@@ -1761,7 +1887,9 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         String sysPrompt = """
             Inspect the provided FULL SUMMARY ENTRIES and LIVE C# CODE and determine ONLY what brand-new tasks should be added to the existing plan to satisfy USER GUIDANCE (and APPROVED UNDERSTANDING).
             Rules:
+            - PRECEDENCE ORDER: USER GUIDANCE > APPROVED UNDERSTANDING > existing file conventions (allow any explicit formatting/reorganization requested by USER GUIDANCE).
             - UNEXECUTED DRAFT RULE: ZERO steps from CURRENT PLAN have been executed on disk yet. Never emit a new task with `ACTION: MODIFY` targeting a symbol from PLANNED-ONLY SYMBOLS; if guidance asks to modify something introduced by an existing draft step, emit `NEW_TASKS: NONE` (that draft step is updated directly).
+            - CONCRETE BEHAVIOR & EDIT STRATEGY: For any `FUNCTION` task, state concrete Trigger -> Affected Target(s) -> Effect behavior (e.g., whether an action affects only `sender` vs. all paired/related targets) and modify existing functions in-place (`ACTION: MODIFY`) instead of creating cloned/duplicate functions unless explicitly requested.
             - DO NOT repeat or rewrite existing steps in CURRENT PLAN (READ-ONLY). Output ONLY genuinely NEW tasks needed.
             - If inspecting a function shows NO code change is needed for it, omit it (do not invent unnecessary tasks).
             - Specify chronological placement for each new task via `PLACE: BEFORE_STEP <n>`, `PLACE: AFTER_STEP <n>`, or `PLACE: END` so producers always come before consumers.
@@ -2276,7 +2404,6 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
         }
         return out;
     }
-
     // =========================================================================
     // DISPLAY & CHECKPOINTING
     // =========================================================================
@@ -2881,7 +3008,9 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
             sysPrompt = """
                 Revise PREVIOUS PLAN DRAFT by thoroughly applying LATEST USER GUIDANCE across all affected steps in ONE pass.
                 Rules:
-                - GUIDANCE PRIORITY: LATEST USER GUIDANCE overrides any conflicting detail in PREVIOUS PLAN DRAFT (CONTRACT_SUMMARY, EXACT_NAMES, and TASKS), APPROVED UNDERSTANDING, and any soft planning rule. Apply LATEST USER GUIDANCE completely without watering it down.
+                - GUIDANCE PRIORITY: LATEST USER GUIDANCE overrides any conflicting detail in PREVIOUS PLAN DRAFT (CONTRACT_SUMMARY, EXACT_NAMES, and TASKS), APPROVED UNDERSTANDING, and existing file conventions. Apply LATEST USER GUIDANCE completely (including any requested formatting/reorganization changes or overrides).
+                - STRUCTURAL CONVENTION RULE (OVERRIDE-SAFE DEFAULT): Unless LATEST USER GUIDANCE or APPROVED UNDERSTANDING explicitly requests a different layout/reorganization, inspect AVAILABLE SECTION ANCHORS and TARGETED LIVE C# EXCERPTS and mirror the file's existing logical organization by splitting edits into separate anchored steps whenever the file separates distinct phases into different locations (e.g., `.Designer.cs` bulk `new Control()` instantiation vs. per-control property configuration paragraphs vs. `Controls.Add(...)` vs. field declarations, or distinct `#region` blocks).
+                - CONCRETE BEHAVIOR & EDIT STRATEGY: Every `FUNCTION` task `GOAL` must state concrete Trigger -> Affected Target(s) -> Effect runtime behavior (exact objects/fields read or mutated, and whether an action affects only `sender` vs. all paired/related targets) rather than echoing abstract phrases. Explicitly modify existing functions in-place (`ACTION: MODIFY`) instead of creating cloned/duplicate functions (`ACTION: INSERT_AFTER`) unless explicitly requested.
                 - ZERO CHANGES EXIST ON DISK BEFORE STEP 1: PREVIOUS PLAN DRAFT is an UNEXECUTED draft — nothing in it has been written to disk yet.
                   * When LATEST USER GUIDANCE asks to modify, adjust, or replace a calculation, field, control, or method introduced by an unexecuted draft step in PREVIOUS PLAN DRAFT, fold that modification directly into that draft step's insertion GOAL (keeping its `INSERT_AFTER`/`INSERT_BEFORE` action on an existing on-disk symbol). NEVER emit `ACTION: MODIFY` targeting a symbol from PLANNED-ONLY SYMBOLS.
                 - FULL FREEDOM ON AFFECTED STEPS: For every step affected by LATEST USER GUIDANCE, freely update `ACTION`, `TYPE`, `TARGET`, `ANCHOR`, `DEPS`, and `GOAL` (or split/merge/reorder steps) so the revised plan implements the guidance cleanly from untouched files on disk. Keep genuinely orthogonal steps intact.
@@ -2903,6 +3032,8 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                 Create a complete, self-contained, chronologically ordered task list and global constraints contract using APPROVED UNDERSTANDING, PRIMARY EDIT TARGETS, and READ-ONLY CONTEXT.
                 Rules:
                 - ZERO CHANGES EXIST ON DISK BEFORE STEP 1: Nothing in APPROVED UNDERSTANDING or CONTRACT_SUMMARY has happened yet. TASKS MUST include EVERY step necessary to satisfy ALL requirements from scratch. Never assume anything in CONTRACT_SUMMARY is already done.
+                - STRUCTURAL CONVENTION RULE (OVERRIDE-SAFE DEFAULT): Unless APPROVED UNDERSTANDING explicitly requests a different layout/reorganization, inspect AVAILABLE SECTION ANCHORS and TARGETED LIVE C# EXCERPTS and mirror the file's existing logical organization by splitting edits into separate anchored steps whenever the file separates distinct phases into different locations (e.g., `.Designer.cs` bulk `new Control()` instantiation vs. per-control property configuration paragraphs vs. `Controls.Add(...)` vs. field declarations, or distinct `#region` blocks). Never dump instantiation and property configuration into one monolithic block when the file separates them.
+                - CONCRETE BEHAVIOR & EDIT STRATEGY: Every `FUNCTION` task `GOAL` must state concrete Trigger -> Affected Target(s) -> Effect runtime behavior (exact objects/fields read or mutated, and whether an action affects only `sender` vs. all paired/related targets) rather than echoing abstract phrases from CONTRACT_SUMMARY. Modify existing functions in-place (`ACTION: MODIFY`) instead of creating cloned/duplicate functions (`ACTION: INSERT_AFTER`) unless explicitly requested by APPROVED UNDERSTANDING.
                 - STRICT CHRONOLOGICAL IMPLEMENTATION ORDER: Every producer/declaration step (creating a file, declaring a field/type, defining a method/event handler) MUST come BEFORE every consumer/caller/wiring step that references it (even if that interleaves files).
                 - Exact full .cs filenames (e.g., Form1.Designer.cs vs Form1.cs). Never target .summary files.
                 - FIELD-VS-METHOD PLACEMENT: Class field declarations ALWAYS target existing `VARIABLE` fields outside methods, NEVER `SECTION: InitializeComponent` or any method body.
@@ -2911,12 +3042,12 @@ public class PlanStage extends AbstractWorkflowStage<PlanStage.Input, PlanStage.
                   * To add new methods: use `ACTION: INSERT_AFTER | TYPE: FUNCTION | TARGET: <existingMethodName> | ANCHOR: NONE` (never `MODIFY` on an entire class).
                   * To insert inside a large method (e.g., InitializeComponent): use `ACTION: INSERT_BEFORE` or `INSERT_AFTER` with `TYPE: SECTION | TARGET: InitializeComponent | ANCHOR: <verbatim line from AVAILABLE SECTION ANCHORS>`.
                   * To edit an existing method: use `ACTION: MODIFY | TYPE: FUNCTION | TARGET: <existingMethodName> | ANCHOR: NONE`.
-                - Combine multiple edits targeting the same file and same line/anchor into ONE single step (never repeat the same anchor across two steps).
+                - Combine multiple edits targeting the same file and same exact line/anchor into ONE single step (never repeat the same anchor across two steps).
                 - List every new or renamed identifier explicitly in EXACT_NAMES (no wildcards like `_*_Clone`, no `etc.` or `...`).
                 - Output TASKS FIRST, then write CONTRACT_SUMMARY with ONLY global invariants/constraints — NEVER put required work only in CONTRACT_SUMMARY without a step in TASKS.
                 - No C# code, no Markdown bold/headings.
                 Output strictly in this plain-text format:
-                THOUGHT: <concise architectural plan and dependency order>
+                THOUGHT: <concise architectural plan, file layout mirroring, behavioral semantics, and dependency order>
                 EXACT_NAMES: <comma-separated exact identifier names, or NONE>
                 TASKS:
                 1. ACTION: <MODIFY|INSERT_BEFORE|INSERT_AFTER|CREATE_FILE> | FILE: <File.cs> | TYPE: <FUNCTION|VARIABLE|CLASS|ENUM|SECTION|FILE> | TARGET: <ExactExistingCSharpSymbol> | ANCHOR: <LINE n :: exact line, #region, using, or NONE> | DEPS: <comma-separated File.cs::SymbolName or NONE> | GOAL: <clear explicit edit description>

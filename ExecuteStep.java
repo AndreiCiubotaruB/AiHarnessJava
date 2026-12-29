@@ -113,6 +113,17 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
         throw ex;
     }
 
+    private boolean shouldUseThinkOnFirstAttempt(PlanStage.PlannedTask task) {
+        if (task == null) return false;
+        boolean isDesigner = task.file() != null
+                && task.file().toLowerCase(Locale.ROOT).endsWith(".designer.cs");
+        if (isDesigner || task.suggestedAction() == DiffAndPatchManager.ActionType.CREATE_FILE) {
+            return false;
+        }
+        String typeUpper = task.targetType() == null ? "" : task.targetType().trim().toUpperCase(Locale.ROOT);
+        return typeUpper.contains("FUNC") || typeUpper.contains("METHOD") || typeUpper.contains("PROP");
+    }
+
     public ExecutedStepRecord executeTask(
             PlanStage.SharedContract contract,
             PlanStage.PlannedTask task,
@@ -144,7 +155,9 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
         if (directRefinementMode && directRefinementSpan != null && fileExists && totalFileLines > 0) {
             resolvedStart = Math.max(1, Math.min(directRefinementSpan.startLine(), totalFileLines));
             resolvedEnd = Math.max(resolvedStart, Math.min(directRefinementSpan.endLine(), totalFileLines));
-            int pad = Math.max(6, budgets.getMaxReadOnlyPaddingLines());
+            int pad = budgets.getMaxReadOnlyPaddingLines() == 0
+                    ? 0
+                    : Math.max(6, budgets.getMaxReadOnlyPaddingLines());
             int spanLen = resolvedEnd - resolvedStart + 1;
             hasNumberedView = true;
             if (spanLen <= budgets.getMaxInspectChunkLines()) {
@@ -231,9 +244,13 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
                 }
             }
 
-            int pad = (resolvedViaAnchor || !symbolExistsOnDisk)
-                    ? Math.max(8, budgets.getMaxReadOnlyPaddingLines())
-                    : budgets.getMaxReadOnlyPaddingLines();
+            int basePad = budgets.getMaxReadOnlyPaddingLines();
+            boolean isSectionTask = "SECTION".equalsIgnoreCase(task.targetType());
+            int pad = (basePad == 0)
+                    ? 0
+                    : (isSectionTask
+                            ? Math.max(12, basePad)
+                            : ((resolvedViaAnchor || !symbolExistsOnDisk) ? Math.max(8, basePad) : basePad));
             hasNumberedView = totalFileLines > 0;
 
             if (spanLen <= budgets.getMaxInspectChunkLines()) {
@@ -263,7 +280,7 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
                         + anchorNote + "\n"
                         + numbered;
             } else {
-                int oversizePad = Math.max(4, budgets.getMaxReadOnlyPaddingLines());
+                int oversizePad = basePad == 0 ? 0 : Math.max(4, basePad);
                 viewedStart = Math.max(1, resolvedStart - oversizePad);
                 viewedEnd = Math.min(totalFileLines, resolvedEnd + oversizePad);
                 liveCodeView = buildLosslessOversizedLiveView(
@@ -278,7 +295,13 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
             Implement ONLY the SINGLE TASK below in valid C# inside the specified FILE and TARGET using the exact live line numbers shown.
             Rules:
             - STRICT SCOPE: Implement EVERY item requested in TASK GOAL (and USER GUIDANCE if present) and NOTHING EXTRA. Do NOT add unrequested methods, fields, or unrelated edits.
-            - PRIORITY ORDER: USER GUIDANCE (if present) and VERIFIER FEEDBACK (if present) OVERRIDE any conflicting details in SHARED CONTRACT or the original TASK GOAL.
+            - PRECEDENCE ORDER: `USER GUIDANCE` (if present) and `VERIFIER FEEDBACK` (if present) > `TASK GOAL` > `SHARED CONTRACT` > existing file conventions.
+            - EXACT RUNTIME BEHAVIOR & EDIT STRATEGY:
+              * Obey the exact Trigger -> Affected Target(s) -> Effect behavior specified (e.g., if an action must update BOTH an original and its paired clone/all targets together, do NOT narrow it to only `sender`; if only `sender` is specified, do NOT mutate others).
+              * Obey the exact edit strategy: when `TASK GOAL` / `USER GUIDANCE` asks to modify an existing function in-place, use `ACTION: MODIFY` on that function and NEVER create a cloned/duplicate function instead. Create a new function ONLY when explicitly requested.
+            - LOCAL STYLE & STRUCTURAL MATCHING (OVERRIDE-SAFE):
+              * By default, match the surrounding code's logical grouping, blank-line paragraphing, statement ordering, and indentation (e.g., if a `.Designer.cs` section only instantiates controls or only sets one control's properties per paragraph, emit ONLY the matching kind of statements in the same style).
+              * If `USER GUIDANCE` or `TASK GOAL` explicitly asks to reformat, relocate, or change the file's structure, follow that explicit request rather than preserving the old layout.
             - FILE & SCOPE ISOLATION: Edit ONLY the specified FILE and TARGET. NEVER edit unrelated files here.
             - READ-ONLY REFERENCE CONTEXT (if provided) shows related symbols and earlier step signatures for reference only — DO NOT edit or duplicate them here.
             - NEVER include line-number prefixes (like "773: ") inside MODIFIED_CODE_START/MODIFIED_CODE_END. Output raw C# code only, matching the exact indentation of the surrounding lines.
@@ -320,7 +343,10 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
         String prevBlamedPatchKey = enforceBlamedDiffCheck ? failureFeedback.previousBlamedPatchKey() : "";
 
         for (int attempt = 1; attempt <= maxRetries; attempt++) {
-            boolean useThinkThisAttempt = isFixPass || directRefinementMode || attempt > 1;
+            boolean useThinkThisAttempt = isFixPass
+                    || directRefinementMode
+                    || attempt > 1
+                    || shouldUseThinkOnFirstAttempt(task);
             System.out.printf("  [Step %d] Generating %s :: %s (attempt %d/%d, mode=%s)...%n",
                     task.stepNumber(), task.file(), task.targetName(), attempt, maxRetries,
                     useThinkThisAttempt ? "think" : "no-think");
@@ -358,7 +384,7 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
                 }
                 if (!failureFeedback.previousFaultyDiff().isBlank()) {
                     userPrompt.append(failureFeedback.explicitlyBlamed()
-                                    ? "Previous Faulty Diff (Undone — DO NOT REPEAT THIS):\n"
+                                    ? "Previous Faulty Diff (REMOVED FROM DISK — none of these lines exist anymore; implement fresh from the live code shown below without reusing the flawed approach):\n"
                                     : "Previous Diff (Rolled Back — Re-apply Against Updated Code):\n")
                               .append(failureFeedback.previousFaultyDiff()).append("\n\n");
                 }
@@ -664,7 +690,9 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
 
         int totalLines = allFileLines.size();
         int spanLen = resolvedEnd - resolvedStart + 1;
-        int pad = Math.max(4, budgets.getMaxReadOnlyPaddingLines());
+        int pad = budgets.getMaxReadOnlyPaddingLines() == 0
+                ? 0
+                : Math.max(4, budgets.getMaxReadOnlyPaddingLines());
 
         Optional<DiffAndPatchManager.LiveLineSpan> detWindow =
                 findDeterministicFocusWindow(allFileLines, resolvedStart, resolvedEnd, task);
@@ -945,15 +973,6 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
         return sb.toString().trim();
     }
 
-    /**
-     * Context-aware leaked line-number prefix stripper:
-     * - Never modifies lines inside C# multi-line verbatim (@"...", $@"...", @$"...") or raw ("""...""") strings.
-     * - Bounds candidate line numbers strictly to the live viewed window [viewStart..viewEnd].
-     * - For multi-line blocks, only strips when the block actually exhibits monotonic leaked numbering
-     *   (never stripping an isolated false-positive line out of nowhere).
-     * - For single-line blocks, requires the exact ": " separator (or empty line after ":") within the viewed window
-     *   and guards against ternary/label continuations.
-     */
     private String stripLeakedLineNumberPrefixes(
             String code,
             int viewStart,
@@ -1010,7 +1029,6 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
         boolean[] shouldStrip = new boolean[n];
 
         if (nonBlankOutsideString <= 1) {
-            // Single-line block: require exact ": " separator (or empty line after ":") and non-ternary context
             for (int i = 0; i < n; i++) {
                 if (!matchesCandidate[i]) continue;
                 boolean exactSep = " ".equals(sepGroup[i]) || remainderGroup[i].isEmpty();
@@ -1019,7 +1037,6 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
                 shouldStrip[i] = true;
             }
         } else {
-            // Multi-line block: require genuine monotonic leaked numbering across >= 2 lines
             int strictlyIncreasingPairs = 0;
             int contiguousPlusOnePairs = 0;
             int prevNum = -1;
@@ -1064,14 +1081,10 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
         return sb.toString();
     }
 
-    /**
-     * Tracks C# multi-line verbatim (@"...", $@"...", @$"...") and raw string literals ("""...""")
-     * as well as block comments across lines so literal contents are never falsely altered.
-     */
     private boolean[] computeMultilineStringStartMask(String[] lines) {
         boolean[] mask = new boolean[lines.length];
         boolean inVerbatim = false;
-        int rawQuoteCount = 0; // >= 3 when inside a C# raw string literal
+        int rawQuoteCount = 0;
         boolean inBlockComment = false;
 
         for (int lineIdx = 0; lineIdx < lines.length; lineIdx++) {
@@ -1124,14 +1137,13 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
                 char next2 = (i + 2 < len) ? line.charAt(i + 2) : '\0';
 
                 if (c == '/' && next == '/') {
-                    break; // rest of line is single-line comment
+                    break;
                 }
                 if (c == '/' && next == '*') {
                     inBlockComment = true;
                     i += 2;
                     continue;
                 }
-                // Raw string literal: optional $... followed by 3+ quotes (e.g., """, $""", $$""")
                 if (c == '$' || c == '"') {
                     int probe = i;
                     while (probe < len && line.charAt(probe) == '$') probe++;
@@ -1145,7 +1157,6 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
                         }
                     }
                 }
-                // Verbatim / interpolated verbatim string: @"...", $@"...", @$"..."
                 if (c == '@' && next == '"') {
                     inVerbatim = true;
                     i += 2;
@@ -1156,7 +1167,6 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
                     i += 3;
                     continue;
                 }
-                // Single-line string or char literal
                 if (c == '"' || c == '\'') {
                     char quote = c;
                     i++;
@@ -1185,12 +1195,10 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
         if (prevNonBlank.endsWith("?")) {
             return true;
         }
-        // Guard against a ternary expression split where "?" appeared on the previous line without a matching ":"
         if (prevNonBlank.contains("?") && !prevNonBlank.contains(":") && !prevNonBlank.endsWith(";")) {
             return true;
         }
         String remTrim = remainder == null ? "" : remainder.trim();
-        // If remainder starts with a binary/closing token, the leading digits were likely an operand rather than a line number
         return remTrim.startsWith(")") || remTrim.startsWith("]") || remTrim.startsWith(",") || remTrim.startsWith(";");
     }
 
@@ -1374,7 +1382,6 @@ public class ExecuteStep extends AbstractWorkflowStage<ExecuteStep.Input, Execut
         StringBuilder sb = new StringBuilder();
         int budget = budgets.getMaxReferenceContextChars();
 
-        // Emit applied steps in chronological plan order (handles spliced EXTRA_TASKS with higher step IDs)
         StringBuilder earlierSb = new StringBuilder();
         Set<Integer> emitted = new HashSet<>();
         if (contract != null && contract.tasks() != null) {

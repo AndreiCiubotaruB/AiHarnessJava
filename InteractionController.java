@@ -12,7 +12,10 @@ import java.awt.image.BufferedImage;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Scanner;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
@@ -42,13 +45,27 @@ public class InteractionController {
         Runtime.getRuntime().addShutdownHook(new Thread(InteractionController::removeTrayIcon, "harness-tray-cleanup"));
     }
 
+    public record AmbiguityOptionItem(
+            String question,
+            String targetPhrase,
+            String targetSection,
+            List<String> options) {}
+
     public enum InitialDecisionType {
         YES,
         RETRY,
-        GUIDANCE
+        GUIDANCE,
+        RESOLVE_AMBIGUITIES
     }
 
-    public record InitialDecision(InitialDecisionType type, String guidanceText) {}
+    public record InitialDecision(
+            InitialDecisionType type,
+            String guidanceText,
+            Map<Integer, Integer> selectedAmbiguityOptions) {
+        public InitialDecision(InitialDecisionType type, String guidanceText) {
+            this(type, guidanceText, Collections.emptyMap());
+        }
+    }
 
     public enum StageGateType {
         YES,
@@ -153,10 +170,6 @@ public class InteractionController {
         repeatThread.start();
     }
 
-    /**
-     * One-shot alert for terminal/final notifications (workflow finished or fatal error)
-     * that should not repeat and should complete playback before the JVM exits.
-     */
     public static void pingOnce(String message) {
         pingOnce(message, TrayIcon.MessageType.INFO);
     }
@@ -184,10 +197,6 @@ public class InteractionController {
         cleanup.start();
     }
 
-    /**
-     * Immediately stops any active chime, cancels the repeat timer, and removes the tray icon.
-     * Triggered automatically on console input (Enter) or when clicking the desktop notification/tray icon.
-     */
     public static void stopPing() {
         PING_GENERATION.incrementAndGet();
 
@@ -210,7 +219,6 @@ public class InteractionController {
     }
 
     private static void emitTerminalAlert(String notice) {
-        // Terminal bell + OSC 9 taskbar flash/alert (Windows Terminal, VS Code, iTerm2)
         System.out.print("\007\u001B]9;" + Utils.collapseWhitespace(notice) + "\007");
         System.out.flush();
     }
@@ -238,9 +246,7 @@ public class InteractionController {
                     TrayIcon icon = new TrayIcon(img, title + " (click to stop alert)", popup);
                     icon.setImageAutoSize(true);
 
-                    // Windows fires ActionListener when the user clicks the toast notification or double-clicks the tray icon
                     icon.addActionListener(e -> stopPing());
-                    // Single-clicking the tray icon also dismisses the repeating alert immediately
                     icon.addMouseListener(new MouseAdapter() {
                         @Override
                         public void mouseClicked(MouseEvent e) {
@@ -255,7 +261,6 @@ public class InteractionController {
                 }
                 activeTrayIcon.displayMessage(title, message, type);
             } catch (AWTException | SecurityException | UnsupportedOperationException ignored) {
-                // Headless or restricted desktop session — fall back silently to audio + terminal bell
             } catch (Throwable ignored) {
             }
         }
@@ -498,21 +503,57 @@ public class InteractionController {
             String latestUnderstanding,
             String ambiguities,
             String proposedUnderstanding) {
+        return awaitInitialStageGate(
+                iteration, latestUnderstanding, ambiguities, Collections.emptyList(), proposedUnderstanding);
+    }
+
+    public InitialDecision awaitInitialStageGate(
+            int iteration,
+            String latestUnderstanding,
+            String ambiguities,
+            List<AmbiguityOptionItem> ambiguityItems,
+            String proposedUnderstanding) {
+
+        List<AmbiguityOptionItem> items = (ambiguityItems == null) ? Collections.emptyList() : ambiguityItems;
+        boolean hasSelectable = !items.isEmpty();
 
         while (true) {
             ping("Stage 1 (Initial Understanding) ready for review.");
             System.out.printf("%n[Stage 1: Initial Understanding (Iteration %d)]%n", iteration);
             System.out.println("  Previous Understanding: " + latestUnderstanding);
-            if (ambiguities != null && !ambiguities.isBlank() && !ambiguities.equalsIgnoreCase("NONE")) {
+
+            if (hasSelectable) {
+                System.out.println("\n  Detected Ambiguities (0-LLM quick resolution available):");
+                for (int i = 0; i < items.size(); i++) {
+                    AmbiguityOptionItem item = items.get(i);
+                    System.out.printf("    [A%d] %s%n", i + 1, item.question());
+                    if (item.targetPhrase() != null && !item.targetPhrase().isBlank()) {
+                        System.out.printf("         Replaces: \"%s\"%n", item.targetPhrase());
+                    }
+                    for (int optIdx = 0; optIdx < item.options().size(); optIdx++) {
+                        System.out.printf("         %d) %s%n", optIdx + 1, item.options().get(optIdx));
+                    }
+                }
+            } else if (ambiguities != null && !ambiguities.isBlank() && !ambiguities.equalsIgnoreCase("NONE")) {
                 System.out.println("  Detected Ambiguities: " + ambiguities);
             }
+
             printDelimiter();
             System.out.println("  Proposed Understanding ('y'): " + proposedUnderstanding);
-            System.out.print("Action (y = proceed to Prepare, r = retry with same context, or type guidance text):\n> ");
+
+            if (hasSelectable && items.size() == 1) {
+                int optCount = items.get(0).options().size();
+                System.out.printf("Action (y = proceed to Prepare, r = retry with same context, 1-%d = select ambiguity option, or type guidance text):%n> ",
+                        optCount);
+            } else if (hasSelectable) {
+                System.out.print("Action (y = proceed to Prepare, r = retry with same context, a = pick ambiguity options 1-N, or type guidance text):\n> ");
+            } else {
+                System.out.print("Action (y = proceed to Prepare, r = retry with same context, or type guidance text):\n> ");
+            }
 
             String input = readLine();
             if (input.isEmpty()) {
-                System.out.println("Please enter 'y', 'r', or guidance text.");
+                System.out.println("Please enter 'y', 'r'" + (hasSelectable ? ", an ambiguity option" : "") + ", or guidance text.");
                 continue;
             }
             if (input.equalsIgnoreCase("y")) {
@@ -521,6 +562,55 @@ public class InteractionController {
             if (input.equalsIgnoreCase("r")) {
                 return new InitialDecision(InitialDecisionType.RETRY, "");
             }
+
+            if (hasSelectable && items.size() == 1 && input.matches("\\d+")) {
+                try {
+                    int choice = Integer.parseInt(input);
+                    int optCount = items.get(0).options().size();
+                    if (choice >= 1 && choice <= optCount) {
+                        Map<Integer, Integer> selected = new LinkedHashMap<>();
+                        selected.put(0, choice - 1);
+                        return new InitialDecision(InitialDecisionType.RESOLVE_AMBIGUITIES, "", selected);
+                    }
+                    System.out.printf("Please enter an option between 1 and %d (or 'y', 'r', or guidance text).%n", optCount);
+                    continue;
+                } catch (NumberFormatException ignored) {
+                }
+            }
+
+            if (hasSelectable && input.equalsIgnoreCase("a")) {
+                Map<Integer, Integer> selected = new LinkedHashMap<>();
+                for (int i = 0; i < items.size(); i++) {
+                    AmbiguityOptionItem item = items.get(i);
+                    int optCount = item.options().size();
+                    System.out.printf("%n  [A%d/%d] %s%n", i + 1, items.size(), item.question());
+                    for (int optIdx = 0; optIdx < optCount; optIdx++) {
+                        System.out.printf("    %d) %s%n", optIdx + 1, item.options().get(optIdx));
+                    }
+                    while (true) {
+                        System.out.printf("  Choose option (1-%d, or press Enter to skip): ", optCount);
+                        String pick = readLine();
+                        if (pick.isEmpty()) {
+                            break;
+                        }
+                        try {
+                            int choice = Integer.parseInt(pick);
+                            if (choice >= 1 && choice <= optCount) {
+                                selected.put(i, choice - 1);
+                                break;
+                            }
+                        } catch (NumberFormatException ignored) {
+                        }
+                        System.out.printf("  Invalid choice. Enter 1-%d or press Enter to skip.%n", optCount);
+                    }
+                }
+                if (!selected.isEmpty()) {
+                    return new InitialDecision(InitialDecisionType.RESOLVE_AMBIGUITIES, "", selected);
+                }
+                System.out.println("  No ambiguity options selected. Returning to Stage 1 gate.");
+                continue;
+            }
+
             return new InitialDecision(InitialDecisionType.GUIDANCE, input);
         }
     }
@@ -710,7 +800,7 @@ public class InteractionController {
                         : cascadeReason.trim()));
             System.out.println("\nChoose an option:");
             System.out.println("  y = proceed with selective rollback & chronological update");
-            System.out.println("  g = change/revise your guidance");
+            System.out.println("  g = add follow-up / revise guidance (layers onto earlier feedback; overrides only conflicts)");
             System.out.println("  n = cancel feedback and keep current changes untouched");
             System.out.print("> ");
 
@@ -722,11 +812,11 @@ public class InteractionController {
                 return new CascadeDecision(CascadeDecisionType.CANCEL, "");
             }
             if (input.equals("g")) {
-                System.out.println("Enter your revised guidance:");
+                System.out.println("Enter follow-up or revised guidance (adds to earlier feedback; overrides only conflicts):");
                 System.out.print("> ");
                 String revised = readLine();
                 if (revised.isEmpty()) {
-                    System.out.println("Guidance cannot be empty. Choose 'n' to cancel or enter revised guidance.");
+                    System.out.println("Guidance cannot be empty. Choose 'n' to cancel or enter follow-up guidance.");
                     continue;
                 }
                 return new CascadeDecision(CascadeDecisionType.CHANGE_GUIDANCE, revised);
@@ -743,11 +833,11 @@ public class InteractionController {
             System.out.println(planDiffDisplay == null || planDiffDisplay.isBlank()
                     ? "(No differences detected)"
                     : planDiffDisplay);
-            System.out.print("\n[Plan Update Gate] Action (y = accept revised plan, r = retry integration, n = cancel & keep current plan, or type revised guidance):\n> ");
+            System.out.print("\n[Plan Update Gate] Action (y = accept revised plan, r = retry integration, n = cancel & keep current plan, or type follow-up/revised guidance):\n> ");
 
             String input = readLine();
             if (input.isEmpty()) {
-                System.out.println("Please enter 'y', 'r', 'n', or revised guidance text.");
+                System.out.println("Please enter 'y', 'r', 'n', or follow-up guidance text.");
                 continue;
             }
             if (input.equalsIgnoreCase("y") || input.equalsIgnoreCase("yes")) {

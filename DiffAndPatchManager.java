@@ -56,6 +56,12 @@ public class DiffAndPatchManager {
             Set<Integer> removedStepNumbers,
             Map<Integer, LiveLineSpan> keptStepSpans) {}
 
+    public record SimulatedFileState(
+            boolean exists,
+            List<String> lines,
+            List<AppliedStepRecord> keptHistory,
+            Set<Integer> removedStepNumbers) {}
+
     public record AppliedStepRecord(
             int stepNumber,
             ActionType actionType,
@@ -350,10 +356,26 @@ public class DiffAndPatchManager {
     /**
      * Maps a pre-Stage-4 original 1-based line span to its exact current live 1-based line span
      * by deterministically replaying the file's active {@code appliedHistory} onto its
-     * {@code originalSnapshots} baseline (0 LLM calls). Handles insertions, deletions,
-     * length-changing modifications, and partial rollbacks + continuations.
+     * {@code originalSnapshots} baseline (0 LLM calls).
      */
     public Optional<LiveLineSpan> mapOriginalLineSpanToLive(Path csFile, int origStartLine, int origEndLine) {
+        if (csFile == null) {
+            return Optional.empty();
+        }
+        Path normalized = csFile.toAbsolutePath().normalize();
+        List<AppliedStepRecord> history = appliedHistory.getOrDefault(normalized, Collections.emptyList());
+        return mapOriginalLineSpanAcrossHistory(normalized, origStartLine, origEndLine, history);
+    }
+
+    /**
+     * Maps a pre-Stage-4 original 1-based line span across an explicit {@code customHistory}
+     * (such as the kept history of a simulated post-rollback file state) without mutating disk.
+     */
+    public Optional<LiveLineSpan> mapOriginalLineSpanAcrossHistory(
+            Path csFile,
+            int origStartLine,
+            int origEndLine,
+            List<AppliedStepRecord> customHistory) {
         if (csFile == null || origStartLine < 1) {
             return Optional.empty();
         }
@@ -375,7 +397,7 @@ public class DiffAndPatchManager {
         int eIdx = Math.max(sIdx, Math.min(safeEnd - 1, origSize - 1));
         int curSize = origSize;
 
-        List<AppliedStepRecord> history = appliedHistory.getOrDefault(normalized, Collections.emptyList());
+        List<AppliedStepRecord> history = customHistory == null ? Collections.emptyList() : customHistory;
         for (AppliedStepRecord rec : history) {
             int newCount = rec.generatedLines().size();
             if (rec.actionType() == ActionType.CREATE_FILE) {
@@ -461,6 +483,27 @@ public class DiffAndPatchManager {
         rolledBackAll = true;
         deleteEmptyDiffDirs(touchedDiffDirs);
         System.out.println("Rollback complete: Restored each modified file to its exact pre-Execute state in one action.");
+    }
+
+    /**
+     * Read-only 0-LLM simulation of the exact in-memory file contents and kept step history
+     * that would exist on disk after removing {@code stepsToRemove} (without writing to disk
+     * or mutating {@code appliedHistory}).
+     */
+    public Optional<SimulatedFileState> simulateFileAfterRemovingSteps(Path csFile, Set<Integer> stepsToRemove) {
+        if (csFile == null || stepsToRemove == null || stepsToRemove.isEmpty()) {
+            return Optional.empty();
+        }
+        Path normalized = csFile.toAbsolutePath().normalize();
+        RollbackSimulation sim = simulateRollbackRemovingSteps(normalized, stepsToRemove);
+        if (sim == null) {
+            return Optional.empty();
+        }
+        return Optional.of(new SimulatedFileState(
+                sim.fileExistsInRebuilt(),
+                List.copyOf(sim.rebuiltLines()),
+                List.copyOf(sim.keptHistory()),
+                Set.copyOf(sim.actuallyRemoved())));
     }
 
     /**
@@ -612,8 +655,6 @@ public class DiffAndPatchManager {
                     }
                 } else {
                     if (origOldCount == 0) {
-                        // Zero-length MODIFY (e.g., editing a previously empty file):
-                        // map its insertion point the same way INSERT_BEFORE maps origStartIdx.
                         if (origStartIdx >= 0 && origStartIdx < origSize) {
                             int mapped = origToRebuilt.get(origStartIdx);
                             if (mapped == -1 || mapped > rebuiltLines.size()) {
@@ -621,7 +662,6 @@ public class DiffAndPatchManager {
                             } else {
                                 rebuiltInsertOrReplaceStart = mapped;
                                 adjustedStartLine = mapped + 1;
-                                // Store endLine = startLine - 1 so future replays preserve origOldCount == 0
                                 adjustedEndLine = adjustedStartLine - 1;
                                 keptSpanEndLine = Math.max(adjustedStartLine, adjustedStartLine + Math.max(0, rec.generatedLines().size() - 1));
                             }
@@ -1359,7 +1399,28 @@ public class DiffAndPatchManager {
             String anchorHint,
             ActionType suggestedAction,
             String contextHint) {
-        return resolveSectionAnchorInternal(this, csFile, targetType, targetName, anchorHint, suggestedAction, contextHint);
+        return resolveSectionAnchorInternal(
+                this, csFile, csFile, null, null,
+                targetType, targetName, anchorHint, suggestedAction, contextHint);
+    }
+
+    /**
+     * Resolves a section anchor against an in-memory simulated post-rollback file state
+     * without mutating the actual file on disk.
+     */
+    public Optional<AnchorResolution> resolveSectionAnchorAgainstSimulatedState(
+            Path originalCsFile,
+            Path simulatedTempFile,
+            List<String> simulatedLines,
+            List<AppliedStepRecord> simulatedHistory,
+            String targetType,
+            String targetName,
+            String anchorHint,
+            ActionType suggestedAction,
+            String contextHint) {
+        return resolveSectionAnchorInternal(
+                this, originalCsFile, simulatedTempFile, simulatedLines, simulatedHistory,
+                targetType, targetName, anchorHint, suggestedAction, contextHint);
     }
 
     public static Optional<AnchorResolution> resolveStaticSectionAnchorDetailed(
@@ -1369,7 +1430,9 @@ public class DiffAndPatchManager {
             String anchorHint,
             ActionType suggestedAction,
             String contextHint) {
-        return resolveSectionAnchorInternal(null, csFile, targetType, targetName, anchorHint, suggestedAction, contextHint);
+        return resolveSectionAnchorInternal(
+                null, csFile, csFile, null, null,
+                targetType, targetName, anchorHint, suggestedAction, contextHint);
     }
 
     public static Optional<LiveLineSpan> resolveLiveSectionAnchorStatic(
@@ -1385,26 +1448,34 @@ public class DiffAndPatchManager {
 
     private static Optional<AnchorResolution> resolveSectionAnchorInternal(
             DiffAndPatchManager tracker,
-            Path csFile,
+            Path originalCsFile,
+            Path parseFile,
+            List<String> preloadedLines,
+            List<AppliedStepRecord> customHistory,
             String targetType,
             String targetName,
             String anchorHint,
             ActionType suggestedAction,
             String contextHint) {
-        if (csFile == null || !Files.exists(csFile) || anchorHint == null || anchorHint.isBlank()
-                || anchorHint.trim().equalsIgnoreCase("NONE")) {
+        if (anchorHint == null || anchorHint.isBlank() || anchorHint.trim().equalsIgnoreCase("NONE")) {
             return Optional.empty();
         }
         try {
-            List<String> lines = Files.readAllLines(csFile);
+            List<String> lines;
+            if (preloadedLines != null) {
+                lines = preloadedLines;
+            } else {
+                if (parseFile == null || !Files.exists(parseFile)) return Optional.empty();
+                lines = Files.readAllLines(parseFile);
+            }
             if (lines.isEmpty()) return Optional.empty();
 
             int scopeStart = 1;
             int scopeEnd = lines.size();
             boolean hasNarrowScope = false;
 
-            if (targetName != null && !targetName.isBlank()) {
-                Optional<LiveLineSpan> enclosing = resolveLiveSymbolSpan(csFile, targetType, targetName, contextHint);
+            if (targetName != null && !targetName.isBlank() && parseFile != null && Files.exists(parseFile)) {
+                Optional<LiveLineSpan> enclosing = resolveLiveSymbolSpan(parseFile, targetType, targetName, contextHint);
                 if (enclosing.isPresent()) {
                     scopeStart = Math.max(1, enclosing.get().startLine());
                     scopeEnd = Math.min(lines.size(), enclosing.get().endLine());
@@ -1426,14 +1497,23 @@ public class DiffAndPatchManager {
                 }
 
                 LiveLineSpan mappedSpan;
-                if (tracker != null) {
-                    Optional<LiveLineSpan> mapped = tracker.mapOriginalLineSpanToLive(csFile, origStart, origEnd);
+                if (tracker != null && originalCsFile != null) {
+                    Optional<LiveLineSpan> mapped = (customHistory != null)
+                            ? tracker.mapOriginalLineSpanAcrossHistory(originalCsFile, origStart, origEnd, customHistory)
+                            : tracker.mapOriginalLineSpanToLive(originalCsFile, origStart, origEnd);
                     if (mapped.isEmpty()) return Optional.empty();
                     mappedSpan = mapped.get();
                 } else {
                     int clampedS = Math.max(1, Math.min(origStart, lines.size()));
                     int clampedE = Math.max(clampedS, Math.min(origEnd, lines.size()));
                     mappedSpan = new LiveLineSpan(clampedS, clampedE);
+                }
+
+                if (mappedSpan.startLine() > lines.size()) {
+                    return Optional.empty();
+                }
+                if (mappedSpan.endLine() > lines.size()) {
+                    mappedSpan = new LiveLineSpan(mappedSpan.startLine(), lines.size());
                 }
 
                 if (!markerText.isBlank() && mappedSpan.startLine() == mappedSpan.endLine()) {
@@ -1444,6 +1524,10 @@ public class DiffAndPatchManager {
                         int bestLine = findClosestMatchingLine(lines, winLo, winHi, expected, markerText);
                         if (bestLine != -1) {
                             mappedSpan = new LiveLineSpan(bestLine, bestLine);
+                        } else if (customHistory != null) {
+                            // Under post-rollback simulation, if the pinned marker text no longer exists near the mapped line,
+                            // the anchor belonged to a reverted step and must be rejected.
+                            return Optional.empty();
                         }
                     }
                 }
